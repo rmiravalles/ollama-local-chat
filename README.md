@@ -12,13 +12,40 @@ code.
 - An Ollama model already downloaded locally
 
 Installing software, Python packages, and models requires network access. Once
-they are installed, using the application does not require internet access.
+they are installed, the application can work offline with a local model.
+
+## Choosing a model
+
+A **local LLM** runs on your own hardware, so inference can happen offline and
+your prompts stay on your machine. A **cloud model** runs on a provider's
+servers: it needs a network connection, sends prompts to the provider, and may
+offer more capable models without requiring powerful local hardware.
+
+Ollama can use cloud models even through its local API. This app restricts its
+connection to that API, but does not itself prevent Ollama from using the
+cloud. For local-only inference, choose a local model and
+[disable Ollama's cloud features](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
+in the Ollama service; restart Ollama after changing its configuration.
+
+**Quick decision guide:**
+
+- **Limited RAM or CPU-only:** start with [qwen2.5:1.5b](https://ollama.com/library/qwen2.5:1.5b)
+  or [llama3.2:1b](https://ollama.com/library/llama3.2:1b).
+- **More memory or a supported GPU:** try [llama3.2:3b](https://ollama.com/library/llama3.2:3b)
+  or [qwen2.5:7b](https://ollama.com/library/qwen2.5:7b) for a potential quality improvement.
+
+Larger models generally need more memory and can be slower. Actual requirements
+depend on quantization, context length, and available RAM/VRAM; download size
+alone is not the memory requirement. Pull a model with `ollama pull <model>`,
+then set its exact name as `OLLAMA_MODEL_NAME` in `.env`.
 
 ## Setup
 
 ```bash
+# Create and activate a virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
+# Install required Python packages
 pip install -r requirements.txt
 ```
 
@@ -40,9 +67,7 @@ OLLAMA_API_KEY=ollama
 ```
 
 The base URL must use `localhost` or a numeric loopback address. `localhost`
-is connected as `127.0.0.1`; use `[::1]` explicitly for an IPv6-only Ollama
-server. Remote Ollama endpoints and HTTP redirects are not supported. The API
-key is required by the client; local Ollama commonly uses `ollama`.
+is connected as `127.0.0.1`. The API key is required by the client; local Ollama commonly uses `ollama`.
 
 ## Run and use
 
@@ -61,8 +86,8 @@ as a completed turn.
 
 - The application binds to `127.0.0.1`, uses a loopback Ollama endpoint, and
   does not use HTTP proxy environment settings or follow Ollama redirects.
-- Conversations are stored in `instance/chats.sqlite3`, not browser cookies.
-  The database is local but **not encrypted**. Protect your user account and
+- Conversations are stored in `instance/chats.sqlite3`.
+- The database is local but **not encrypted**. Protect your user account and
   disk; other processes with access to the database can read your chats.
 - Deleting a chat does not guarantee forensic erasure from the disk or backups.
   Stop the app before manually backing up or deleting the database.
@@ -70,8 +95,6 @@ as a completed turn.
   licenses. The content security policy blocks automatic remote images and
   other external resources. Clicking a link can still navigate the browser
   away from the application.
-- Previous versions stored chat history in a browser cookie. Those chats are
-  not automatically imported.
 
 This is a single-user local application, not a hardened multi-user server.
 Do not expose it or Ollama to an untrusted network.
