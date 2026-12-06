@@ -1,106 +1,223 @@
+import ipaddress
 import os
+import sqlite3
+from pathlib import Path
+from urllib.parse import urlsplit
 
-from flask import Flask, render_template, request, session
-from openai import OpenAI
+import httpx
+import openai
 from dotenv import load_dotenv
-
-app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "dev-secret-key")
+from flask import Flask, abort, g, redirect, render_template, request, url_for
 
 
-load_dotenv()
+def validate_local_url(value: str) -> None:
+    try:
+        url = urlsplit(value)
+        hostname = url.hostname
+        url.port
+        if not hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError
+        local = hostname.lower() == "localhost" or ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        local = False
+    if not local or url.scheme not in ("http", "https"):
+        raise ValueError("OLLAMA_BASE_URL must use a local loopback address.")
 
 
-def get_required_env(name: str) -> str:
-    value = os.getenv(name)
-    if not value:
-        raise RuntimeError(
-            f"Missing required environment variable '{name}'. Add it to your .env file."
+def create_app(config=None, *, ollama_client=None):
+    load_dotenv()
+    app = Flask(__name__, instance_relative_config=True)
+    app.config.from_mapping(
+        DATABASE=str(Path(app.instance_path) / "chats.sqlite3"),
+        OLLAMA_BASE_URL=os.getenv("OLLAMA_BASE_URL"),
+        OLLAMA_MODEL_NAME=os.getenv("OLLAMA_MODEL_NAME"),
+        OLLAMA_API_KEY=os.getenv("OLLAMA_API_KEY"),
+        MAX_CONTENT_LENGTH=1024 * 1024,
+        TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"],
+    )
+    if config:
+        app.config.update(config)
+    for name in ("OLLAMA_BASE_URL", "OLLAMA_MODEL_NAME", "OLLAMA_API_KEY"):
+        if not app.config[name]:
+            raise RuntimeError(f"Missing required environment variable '{name}'.")
+    validate_local_url(app.config["OLLAMA_BASE_URL"])
+
+    if ollama_client is None:
+        base_url = urlsplit(app.config["OLLAMA_BASE_URL"])
+        if base_url.hostname.lower() == "localhost":
+            port = f":{base_url.port}" if base_url.port is not None else ""
+            base_url = base_url._replace(netloc=f"127.0.0.1{port}")
+        ollama_client = openai.OpenAI(
+            base_url=base_url.geturl(),
+            api_key=app.config["OLLAMA_API_KEY"],
+            timeout=120.0,
+            max_retries=0,
+            http_client=httpx.Client(trust_env=False, follow_redirects=False),
         )
-    return value
+    app.extensions["ollama_client"] = ollama_client
 
-
-OLLAMA_BASE_URL = get_required_env("OLLAMA_BASE_URL")
-OLLAMA_MODEL_NAME = get_required_env("OLLAMA_MODEL_NAME")
-OLLAMA_API_KEY = get_required_env("OLLAMA_API_KEY")
-
-client = OpenAI(
-    base_url=OLLAMA_BASE_URL,
-    api_key=OLLAMA_API_KEY,
-)
-
-
-def validate_ollama_configuration() -> None:
-    models = client.models.list()
-    available_models = {model.id for model in models.data}
-
-    if OLLAMA_MODEL_NAME not in available_models:
-        raise RuntimeError(
-            f"Model '{OLLAMA_MODEL_NAME}' is not available from Ollama at {OLLAMA_BASE_URL}."
+    database_path = Path(app.config["DATABASE"])
+    database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(database_path, os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+    with sqlite3.connect(database_path) as db:
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY,
+                conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL
+            );
+            """
         )
 
+    def get_db():
+        if "db" not in g:
+            g.db = sqlite3.connect(app.config["DATABASE"])
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA foreign_keys = ON")
+        return g.db
 
-def get_chat_history() -> list[dict[str, str]]:
-    history = session.get("chat_history", [])
-    if not isinstance(history, list):
-        return []
-    return [message for message in history if isinstance(message, dict)]
+    @app.teardown_appcontext
+    def close_db(_error):
+        db = g.pop("db", None)
+        if db is not None:
+            db.close()
 
+    @app.after_request
+    def secure_response(response):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
 
-def set_chat_history(history: list[dict[str, str]]) -> None:
-    session["chat_history"] = history
+    @app.before_request
+    def reject_cross_origin_posts():
+        if request.method == "POST":
+            origin = request.headers.get("Origin")
+            if origin and origin != request.host_url.rstrip("/"):
+                abort(403)
 
-@app.route("/", methods=["GET", "POST"])
-def index():
-    error_text = ""
-    user_message = ""
-    chat_history = get_chat_history()
+    @app.errorhandler(sqlite3.Error)
+    def database_error(error):
+        app.logger.error("Chat database error: %s", error)
+        return "Unable to access the local chat database. Check its permissions and available space.", 500
 
-    if request.method == "POST" and request.form.get("action") == "clear":
-        session.pop("chat_history", None)
-        chat_history = []
+    def render_chat(conversation_id=None, *, error="", prompt="", status=200):
+        db = get_db()
+        conversations = db.execute(
+            "SELECT id, title FROM conversations ORDER BY id DESC"
+        ).fetchall()
+        history = []
+        if conversation_id is not None:
+            if not db.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+                abort(404)
+            history = db.execute(
+                "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
+                (conversation_id,),
+            ).fetchall()
         return render_template(
             "index.html",
-            error="",
-            prompt="",
-            model_name=OLLAMA_MODEL_NAME,
-            base_url=OLLAMA_BASE_URL,
-            chat_history=chat_history,
-        )
+            conversations=conversations,
+            conversation_id=conversation_id,
+            chat_history=history,
+            error=error,
+            prompt=prompt,
+            model_name=app.config["OLLAMA_MODEL_NAME"],
+            base_url=app.config["OLLAMA_BASE_URL"],
+        ), status
 
-    if request.method == "POST":
-        user_message = request.form.get("message", "").strip()
-
-        if not user_message:
-            error_text = "Please enter a message before sending."
+    @app.route("/", methods=["GET", "POST"])
+    @app.route("/chat/<int:conversation_id>", methods=["GET", "POST"])
+    def index(conversation_id=None):
+        if request.method == "GET":
+            return render_chat(conversation_id)
+        message = request.form.get("message", "").strip()
+        if not message:
+            return render_chat(conversation_id, error="Please enter a message before sending.")
+        db = get_db()
+        if conversation_id is not None:
+            if not db.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+                abort(404)
+            history = [dict(row) for row in db.execute(
+                "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
+                (conversation_id,),
+            )]
         else:
-            try:
-                chat_history = chat_history + [{"role": "user", "content": user_message}]
-                response = client.chat.completions.create(
-                    model=OLLAMA_MODEL_NAME,
-                    messages=chat_history,
-                )
-                response_text = response.choices[0].message.content or ""
-                chat_history = chat_history + [
-                    {"role": "assistant", "content": response_text}
-                ]
-                set_chat_history(chat_history)
-            except Exception:
-                app.logger.exception("Failed to generate an Ollama response")
-                error_text = (
-                    "Could not reach Ollama or generate a response. "
-                    "Check that Ollama is running and the selected model is available."
-                )
+            history = []
+        try:
+            response = ollama_client.chat.completions.create(
+                model=app.config["OLLAMA_MODEL_NAME"],
+                messages=history + [{"role": "user", "content": message}],
+            )
+            choices = getattr(response, "choices", None)
+            first_message = getattr(choices[0], "message", None) if isinstance(choices, list) and choices else None
+            response_text = getattr(first_message, "content", None)
+            if not isinstance(response_text, str) or not response_text.strip():
+                raise ValueError("Ollama returned an empty or malformed response.")
+        except openai.APITimeoutError:
+            app.logger.warning("Ollama request timed out")
+            return render_chat(conversation_id, error="Ollama timed out. Please retry.", prompt=message, status=504)
+        except openai.APIConnectionError:
+            app.logger.warning("Ollama is unreachable")
+            return render_chat(conversation_id, error="Could not connect to Ollama. Check that it is running.", prompt=message, status=503)
+        except openai.APIStatusError as error:
+            app.logger.warning("Ollama returned HTTP %s", error.status_code)
+            return render_chat(conversation_id, error="Ollama could not generate a response. Check the selected model.", prompt=message, status=502)
+        except openai.APIError:
+            app.logger.exception("Ollama returned an invalid response")
+            return render_chat(conversation_id, error="Ollama returned an invalid response. Please retry.", prompt=message, status=502)
+        except ValueError:
+            app.logger.warning("Ollama returned an empty or malformed response")
+            return render_chat(conversation_id, error="Ollama returned an empty or invalid response. Please retry.", prompt=message, status=502)
 
-    return render_template(
-        "index.html",
-        error=error_text,
-        prompt=user_message,
-        model_name=OLLAMA_MODEL_NAME,
-        base_url=OLLAMA_BASE_URL,
-        chat_history=chat_history,
-    )
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if conversation_id is None:
+                conversation_id = db.execute(
+                    "INSERT INTO conversations (title) VALUES (?)", (message[:80],)
+                ).lastrowid
+            else:
+                current = [dict(row) for row in db.execute(
+                    "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
+                    (conversation_id,),
+                )]
+                if current != history or not db.execute(
+                    "SELECT id FROM conversations WHERE id = ?", (conversation_id,)
+                ).fetchone():
+                    return render_chat(None, error="Conversation changed while generating. Please retry.", prompt=message, status=409)
+            db.executemany(
+                "INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
+                [(conversation_id, "user", message), (conversation_id, "assistant", response_text)],
+            )
+        return redirect(url_for("index", conversation_id=conversation_id))
+
+    @app.post("/chat/<int:conversation_id>/delete")
+    def delete_conversation(conversation_id):
+        db = get_db()
+        with db:
+            cursor = db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+        if not cursor.rowcount:
+            abort(404)
+        return redirect(url_for("index"))
+
+    return app
+
 
 if __name__ == "__main__":
-    validate_ollama_configuration()
-    app.run(debug=True)
+    app = create_app()
+    try:
+        models = app.extensions["ollama_client"].models.list()
+    except openai.APIError as error:
+        raise SystemExit(f"Could not connect to Ollama: {error}") from error
+    if app.config["OLLAMA_MODEL_NAME"] not in {model.id for model in models.data}:
+        raise SystemExit(f"Model '{app.config['OLLAMA_MODEL_NAME']}' is not available in Ollama.")
+    app.run(host="127.0.0.1", debug=False)

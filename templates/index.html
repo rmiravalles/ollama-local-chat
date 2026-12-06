@@ -3,8 +3,7 @@
 <head>
     <title>Local AI Chat</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <link rel="preconnect" href="https://cdn.jsdelivr.net">
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.11.1/styles/github.min.css">
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/github.min.css') }}">
     <style>
         :root {
             color-scheme: light;
@@ -174,6 +173,19 @@
             color: var(--muted);
             margin: 0;
         }
+
+        .conversations {
+            padding: 16px 24px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .conversations ul {
+            padding-left: 20px;
+        }
+
+        .conversations a {
+            color: var(--text);
+        }
     </style>
 </head>
 <body>
@@ -181,11 +193,25 @@
         <section class="card">
             <header>
                 <h1>Local AI Chat</h1>
-                <p class="meta">Connected to {{ model_name }} at {{ base_url }}</p>
+                <p class="meta">Configured for {{ model_name }} at {{ base_url }}</p>
                 {% if error %}
                     <p class="error">{{ error }}</p>
                 {% endif %}
             </header>
+
+            <nav class="conversations" aria-label="Conversations">
+                <a href="{{ url_for('index') }}">New chat</a>
+                {% if conversations %}
+                    <ul>
+                        {% for conversation in conversations %}
+                            <li>
+                                <a href="{{ url_for('index', conversation_id=conversation.id) }}"
+                                   {% if conversation.id == conversation_id %}aria-current="page"{% endif %}>{{ conversation.title }}</a>
+                            </li>
+                        {% endfor %}
+                    </ul>
+                {% endif %}
+            </nav>
 
             <form method="POST">
                 <textarea
@@ -196,9 +222,14 @@
 
                 <div class="form-actions">
                     <button type="submit">Send</button>
-                    <button type="submit" name="action" value="clear">Clear Chat</button>
                 </div>
             </form>
+
+            {% if conversation_id %}
+                <form method="POST" action="{{ url_for('delete_conversation', conversation_id=conversation_id) }}">
+                    <button type="submit">Delete chat</button>
+                </form>
+            {% endif %}
 
             <section class="response-shell">
                 <h2>Chat History</h2>
@@ -225,30 +256,10 @@
         </section>
     </main>
 
-    <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.11.1/lib/highlight.min.js"></script>
-    <script>
-        document.querySelectorAll('.markdown-source').forEach((source) => {
-            const target = source.previousElementSibling;
-
-            if (!target) {
-                return;
-            }
-
-            const markdown = JSON.parse(source.textContent);
-            const renderedHtml = marked.parse(markdown, {
-                breaks: true,
-                gfm: true,
-            });
-
-            target.innerHTML = DOMPurify.sanitize(renderedHtml);
-
-            target.querySelectorAll('pre code').forEach((block) => {
-                hljs.highlightElement(block);
-            });
-        });
-    </script>
+    <script src="{{ url_for('static', filename='vendor/marked.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/purify.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/highlight.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='chat.js') }}"></script>
 
 </body>
 </html>
