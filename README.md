@@ -79,6 +79,7 @@ Open <http://127.0.0.1:5000>. The app checks Ollama and the configured model
 at startup. Type a message and select **Send**; choose **New chat** for a new
 conversation, or select an existing conversation to continue it. **Delete
 chat** deletes the selected conversation and its messages from the database.
+The app shows **Thinking...** while it waits for a response.
 If generation fails, the prompt remains available to retry and is not saved
 as a completed turn.
 
@@ -105,6 +106,12 @@ Run the local tests without a running model or network access:
 
 ```bash
 python -m unittest discover -s tests -v
+```
+
+The chat interface tests also require Node.js:
+
+```bash
+node --test tests/test_chat.js
 ```
 
 ## Troubleshooting

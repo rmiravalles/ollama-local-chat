@@ -213,8 +213,9 @@
                 {% endif %}
             </nav>
 
-            <form method="POST">
+            <form id="chat-form" method="POST">
                 <textarea
+                    id="chat-message"
                     name="message"
                     rows="6"
                     placeholder="Ask something..."
@@ -223,6 +224,7 @@
                 <div class="form-actions">
                     <button type="submit">Send</button>
                 </div>
+                <p id="thinking-status" class="response-empty" role="status" hidden>Thinking...</p>
             </form>
 
             {% if conversation_id %}

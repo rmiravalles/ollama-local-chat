@@ -15,3 +15,17 @@ document.querySelectorAll('.markdown-source').forEach((source) => {
         hljs.highlightElement(block);
     });
 });
+
+const chatForm = document.querySelector('#chat-form');
+const chatMessage = document.querySelector('#chat-message');
+const thinkingStatus = document.querySelector('#thinking-status');
+
+chatForm.addEventListener('submit', () => {
+    if (chatMessage.value.trim()) {
+        thinkingStatus.hidden = false;
+    }
+});
+
+window.addEventListener('pageshow', () => {
+    thinkingStatus.hidden = true;
+});
