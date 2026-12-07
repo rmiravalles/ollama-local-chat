@@ -89,6 +89,14 @@
             background: #fff;
         }
 
+        select {
+            padding: 10px 12px;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            font: inherit;
+            background: #fff;
+        }
+
         button {
             border: 0;
             border-radius: 999px;
@@ -193,7 +201,7 @@
         <section class="card">
             <header>
                 <h1>Local AI Chat</h1>
-                <p class="meta">Configured for {{ model_name }} at {{ base_url }}</p>
+                <p class="meta">{% if model_name %}Model: {{ model_name }} · {% endif %}Ollama: {{ base_url }}</p>
                 {% if error %}
                     <p class="error">{{ error }}</p>
                 {% endif %}
@@ -214,6 +222,13 @@
             </nav>
 
             <form id="chat-form" method="POST">
+                {% if not conversation_id %}
+                    <label for="chat-model">Model for this conversation</label>
+                    <select id="chat-model" name="model">
+                        <option value="base"{% if model_choice == 'base' %} selected{% endif %}>Base model ({{ base_model_name }})</option>
+                        <option value="zen"{% if model_choice == 'zen' %} selected{% endif %}>Zen assistant ({{ zen_model_name }})</option>
+                    </select>
+                {% endif %}
                 <textarea
                     id="chat-message"
                     name="message"

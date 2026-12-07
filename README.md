@@ -69,6 +69,22 @@ OLLAMA_API_KEY=ollama
 The base URL must use `localhost` or a numeric loopback address. `localhost`
 is connected as `127.0.0.1`. The API key is required by the client; local Ollama commonly uses `ollama`.
 
+### Optional Zen assistant
+
+Create the customized model from the included `Modelfile`:
+
+```bash
+ollama create qwen-zen -f Modelfile
+```
+
+It uses `qwen2.5:1.5b`, a temperature of 0.9, and a soothing, pragmatic
+persona that includes a Stoic saying in each response. These are instructions,
+not guarantees of model behavior. Edit the `FROM`, `PARAMETER`, or `SYSTEM`
+entries to customize it, then rerun the create command. If your configured base
+model differs from `qwen2.5:1.5b`, change `FROM` to match it before creating
+the Zen model. If you give the created model a different name, set
+`OLLAMA_ZEN_MODEL_NAME` in `.env` to that name.
+
 ## Run and use
 
 ```bash
@@ -77,7 +93,11 @@ python app.py
 
 Open <http://127.0.0.1:5000>. The app checks Ollama and the configured model
 at startup. Type a message and select **Send**; choose **New chat** for a new
-conversation, or select an existing conversation to continue it. **Delete
+conversation, or select an existing conversation to continue it. When starting
+a chat, choose either the configured base model or the Zen assistant. The
+choice is saved for that conversation and cannot be changed later; existing
+chats use the configured base model when the app first starts after the upgrade. The
+base model remains available without creating the Zen model. **Delete
 chat** deletes the selected conversation and its messages from the database.
 The app shows **Thinking...** while it waits for a response.
 If generation fails, the prompt remains available to retry and is not saved
@@ -118,6 +138,7 @@ node --test tests/test_chat.js
 
 - **Missing configuration:** check `.env` for all three required variables.
 - **Model unavailable:** run `ollama list` and pull or select the correct model.
+  For the Zen assistant, create it with `ollama create qwen-zen -f Modelfile`.
 - **Ollama unreachable:** ensure the local service is running and the URL and
   port are correct.
 - **Database error:** check permissions and available space in `instance/`.

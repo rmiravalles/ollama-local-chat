@@ -31,6 +31,7 @@ def create_app(config=None, *, ollama_client=None):
         DATABASE=str(Path(app.instance_path) / "chats.sqlite3"),
         OLLAMA_BASE_URL=os.getenv("OLLAMA_BASE_URL"),
         OLLAMA_MODEL_NAME=os.getenv("OLLAMA_MODEL_NAME"),
+        OLLAMA_ZEN_MODEL_NAME=os.getenv("OLLAMA_ZEN_MODEL_NAME", "qwen-zen"),
         OLLAMA_API_KEY=os.getenv("OLLAMA_API_KEY"),
         MAX_CONTENT_LENGTH=1024 * 1024,
         TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"],
@@ -65,7 +66,8 @@ def create_app(config=None, *, ollama_client=None):
             """
             CREATE TABLE IF NOT EXISTS conversations (
                 id INTEGER PRIMARY KEY,
-                title TEXT NOT NULL
+                title TEXT NOT NULL,
+                model_name TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
@@ -75,6 +77,14 @@ def create_app(config=None, *, ollama_client=None):
             );
             """
         )
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(conversations)")}
+        if "model_name" not in columns:
+            db.execute("ALTER TABLE conversations ADD COLUMN model_name TEXT")
+            db.execute(
+                "UPDATE conversations SET model_name = ?",
+                (app.config["OLLAMA_MODEL_NAME"],),
+            )
 
     def get_db():
         if "db" not in g:
@@ -117,9 +127,14 @@ def create_app(config=None, *, ollama_client=None):
             "SELECT id, title FROM conversations ORDER BY id DESC"
         ).fetchall()
         history = []
+        model_name = None
         if conversation_id is not None:
-            if not db.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+            conversation = db.execute(
+                "SELECT model_name FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conversation is None:
                 abort(404)
+            model_name = conversation["model_name"]
             history = db.execute(
                 "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
                 (conversation_id,),
@@ -131,7 +146,10 @@ def create_app(config=None, *, ollama_client=None):
             chat_history=history,
             error=error,
             prompt=prompt,
-            model_name=app.config["OLLAMA_MODEL_NAME"],
+            model_name=model_name,
+            base_model_name=app.config["OLLAMA_MODEL_NAME"],
+            zen_model_name=app.config["OLLAMA_ZEN_MODEL_NAME"],
+            model_choice=request.form.get("model", "base"),
             base_url=app.config["OLLAMA_BASE_URL"],
         ), status
 
@@ -140,13 +158,26 @@ def create_app(config=None, *, ollama_client=None):
     def index(conversation_id=None):
         if request.method == "GET":
             return render_chat(conversation_id)
+        if conversation_id is None:
+            model_choices = {
+                "base": app.config["OLLAMA_MODEL_NAME"],
+                "zen": app.config["OLLAMA_ZEN_MODEL_NAME"],
+            }
+            model_choice = request.form.get("model", "base")
+            if model_choice not in model_choices:
+                abort(400, "Invalid model selection.")
+            model_name = model_choices[model_choice]
         message = request.form.get("message", "").strip()
         if not message:
             return render_chat(conversation_id, error="Please enter a message before sending.")
         db = get_db()
         if conversation_id is not None:
-            if not db.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+            conversation = db.execute(
+                "SELECT model_name FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conversation is None:
                 abort(404)
+            model_name = conversation["model_name"]
             history = [dict(row) for row in db.execute(
                 "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
                 (conversation_id,),
@@ -155,7 +186,7 @@ def create_app(config=None, *, ollama_client=None):
             history = []
         try:
             response = ollama_client.chat.completions.create(
-                model=app.config["OLLAMA_MODEL_NAME"],
+                model=model_name,
                 messages=history + [{"role": "user", "content": message}],
             )
             choices = getattr(response, "choices", None)
@@ -183,7 +214,8 @@ def create_app(config=None, *, ollama_client=None):
             db.execute("BEGIN IMMEDIATE")
             if conversation_id is None:
                 conversation_id = db.execute(
-                    "INSERT INTO conversations (title) VALUES (?)", (message[:80],)
+                    "INSERT INTO conversations (title, model_name) VALUES (?, ?)",
+                    (message[:80], model_name),
                 ).lastrowid
             else:
                 current = [dict(row) for row in db.execute(

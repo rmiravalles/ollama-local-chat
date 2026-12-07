@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,12 +12,14 @@ import httpx
 class FakeCompletions:
     def __init__(self):
         self.messages = []
+        self.models = []
         self.error = None
 
     def create(self, *, model, messages):
         if self.error:
             raise self.error
         self.messages.append(messages)
+        self.models.append(model)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content="Local answer"))]
         )
@@ -74,6 +77,62 @@ class ChatTests(unittest.TestCase):
                 {"role": "user", "content": "Follow up"},
             ],
         )
+
+    def test_selected_model_is_remembered_for_conversation(self):
+        response = self.browser.post("/", data={"message": "Hello", "model": "zen"})
+        self.assertEqual(response.status_code, 302)
+        location = response.location
+        self.assertEqual(self.completions.models[-1], "qwen-zen")
+        self.assertIn(b"qwen-zen", self.browser.get(location).data)
+        self.browser.post(location, data={"message": "Again", "model": "base"})
+        self.assertEqual(self.completions.models[-1], "qwen-zen")
+        second_app = chat_app.create_app(
+            self.settings,
+            ollama_client=SimpleNamespace(chat=SimpleNamespace(completions=self.completions)),
+        )
+        second_app.test_client().post(location, data={"message": "After restart"})
+        self.assertEqual(self.completions.models[-1], "qwen-zen")
+
+    def test_failed_zen_request_preserves_selection_for_retry(self):
+        self.completions.error = chat_app.openai.APIConnectionError(request=None)
+        response = self.browser.post("/", data={"message": "Hello", "model": "zen"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn(b'value="zen" selected', response.data)
+        self.assertIn(b"Hello", response.data)
+
+    def test_unknown_model_selection_is_rejected(self):
+        response = self.browser.post("/", data={"message": "Hello", "model": "other-model"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.completions.messages, [])
+
+    def test_existing_database_conversations_use_configured_base_model(self):
+        legacy_database = str(Path(self.directory.name) / "legacy.sqlite3")
+        with sqlite3.connect(legacy_database) as db:
+            db.executescript("""
+                CREATE TABLE conversations (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY,
+                    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL
+                );
+                INSERT INTO conversations VALUES (1, 'Old chat');
+                INSERT INTO messages VALUES (1, 1, 'user', 'Old question');
+            """)
+        settings = {**self.settings, "DATABASE": legacy_database}
+        app = chat_app.create_app(
+            settings, ollama_client=SimpleNamespace(chat=SimpleNamespace(completions=self.completions))
+        )
+        response = app.test_client().post("/chat/1", data={"message": "Continue"})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.completions.models[-1], "test-model")
+        self.assertEqual(self.completions.messages[-1][0]["content"], "Old question")
+        settings["OLLAMA_MODEL_NAME"] = "new-base"
+        restarted = chat_app.create_app(
+            settings, ollama_client=SimpleNamespace(chat=SimpleNamespace(completions=self.completions))
+        )
+        restarted.test_client().post("/chat/1", data={"message": "Continue again"})
+        self.assertEqual(self.completions.models[-1], "test-model")
 
     def test_failure_does_not_save_unanswered_message(self):
         location = self.browser.post("/", data={"message": "Good"}).location
