@@ -78,11 +78,7 @@ ollama create qwen-zen -f Modelfile
 ```
 
 It uses `qwen2.5:1.5b`, a temperature of 0.9, and a soothing, pragmatic
-persona that includes a Stoic saying in each response. These are instructions,
-not guarantees of model behavior. Edit the `FROM`, `PARAMETER`, or `SYSTEM`
-entries to customize it, then rerun the create command. If your configured base
-model differs from `qwen2.5:1.5b`, change `FROM` to match it before creating
-the Zen model. If you give the created model a different name, set
+persona that includes a short and practical advice on mindfulness and well-being practices in each response, backed by sayings of Zen masters. These are instructions, not guarantees of model behavior. Edit the `FROM`, `PARAMETER`, or `SYSTEM` entries to customize it, then rerun the create command. If your configured base model differs from `qwen2.5:1.5b`, change `FROM` to match it before creating the Zen model. If you give the created model a different name, set
 `OLLAMA_ZEN_MODEL_NAME` in `.env` to that name.
 
 ## Run and use
@@ -118,7 +114,7 @@ as a completed turn.
   away from the application.
 
 This is a single-user local application, not a hardened multi-user server.
-Do not expose it or Ollama to an untrusted network.
+**Do not expose it or Ollama to an untrusted network.**
 
 ## Tests
 
