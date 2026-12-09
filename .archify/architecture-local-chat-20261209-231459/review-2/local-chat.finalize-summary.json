@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "architecture",
+  "quality": "showcase",
+  "specification": {
+    "path": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+    "sha256": "2ab88ca998fa8413fa08627e8dd42b16aa7d73c6ba1286cb58e9382f9577915d",
+    "bytes": 3845
+  },
+  "artifact": {
+    "path": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+    "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+    "bytes": 943431
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/review-2/local-chat.finalize.json",
+    "summaryReceipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/review-2/local-chat.finalize-summary.json",
+    "browserCheckReceipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/review-2/local-chat.browser-check.json"
+  },
+  "repositoryReferences": {
+    "status": "verified",
+    "revision": "7520eeafabed6572e58843dcc16430d955e8c3c3",
+    "count": 12
+  },
+  "codeAnalysisOffer": {
+    "action": "offer-code-analysis",
+    "reason": "Archify’s built-in Architecture Diagnosis adds component findings, a radial star map, and a rotatable 3D view of repository dependencies.",
+    "instruction": "Use the referenced pitch once per repository and wait for consent before starting.",
+    "dependencies": "installed",
+    "diagramButton": true,
+    "quality": "showcase",
+    "start": {
+      "argv": [
+        "/home/rodrigo/.nvm/versions/node/v22.23.2/bin/node",
+        "/home/rodrigo/.agents/skills/archify/bin/archify.mjs",
+        "start",
+        "/home/rodrigo/Repos/ollama-local-chat",
+        "--ir",
+        "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+        "--quality",
+        "showcase"
+      ]
+    },
+    "reference": "references/delivery-contract.md#architecture-diagnosis-offer"
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.3.5",
+    "availableVersion": "3.3.5",
+    "releaseNotes": null,
+    "checkedAt": "2026-12-09T22:15:45.775Z",
+    "source": "cache",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 13862,
+  "browserCheck": {
+    "requested": true,
+    "ran": true
+  }
+}

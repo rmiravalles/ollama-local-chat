@@ -1,0 +1,384 @@
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "finalize",
+  "status": "skipped",
+  "type": "architecture",
+  "quality": "showcase",
+  "startedAt": "2026-12-09T22:15:45.699Z",
+  "specification": {
+    "path": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+    "sha256": "2ab88ca998fa8413fa08627e8dd42b16aa7d73c6ba1286cb58e9382f9577915d",
+    "bytes": 3845
+  },
+  "artifact": {
+    "path": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+    "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+    "bytes": 943431
+  },
+  "stages": {
+    "validate": {
+      "status": "pass",
+      "exitCode": 0,
+      "durationMs": null,
+      "execution": "embedded-in-deliver",
+      "command": [
+        "/home/rodrigo/.nvm/versions/node/v22.23.2/bin/node",
+        "/home/rodrigo/.agents/skills/archify/bin/archify.mjs",
+        "deliver",
+        "architecture",
+        "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+        "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+        "--quality",
+        "showcase",
+        "--repo-root",
+        "/home/rodrigo/Repos/ollama-local-chat",
+        "--json"
+      ],
+      "receipt": {
+        "schemaVersion": 1,
+        "ok": true,
+        "command": "validate",
+        "specification": {
+          "sha256": "2ab88ca998fa8413fa08627e8dd42b16aa7d73c6ba1286cb58e9382f9577915d",
+          "bytes": 3845
+        },
+        "validation": {
+          "checksPassed": 9,
+          "checkCount": 9,
+          "compositionProfile": "showcase",
+          "compositionStatus": "pass",
+          "errors": 0,
+          "warnings": 0
+        }
+      }
+    },
+    "deliver": {
+      "status": "pass",
+      "exitCode": 0,
+      "durationMs": 459,
+      "command": [
+        "/home/rodrigo/.nvm/versions/node/v22.23.2/bin/node",
+        "/home/rodrigo/.agents/skills/archify/bin/archify.mjs",
+        "deliver",
+        "architecture",
+        "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+        "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+        "--quality",
+        "showcase",
+        "--repo-root",
+        "/home/rodrigo/Repos/ollama-local-chat",
+        "--json"
+      ],
+      "receipt": {
+        "schemaVersion": 1,
+        "receiptId": "e6081d42-83d2-44bc-9c44-3df1a847f66f",
+        "ok": true,
+        "command": "deliver",
+        "type": "architecture",
+        "input": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+        "output": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+        "specification": {
+          "sha256": "2ab88ca998fa8413fa08627e8dd42b16aa7d73c6ba1286cb58e9382f9577915d",
+          "bytes": 3845
+        },
+        "artifact": {
+          "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+          "bytes": 943431
+        },
+        "validation": {
+          "checksPassed": 9,
+          "checkCount": 9,
+          "compositionProfile": "showcase",
+          "compositionStatus": "pass",
+          "errors": 0,
+          "warnings": 0
+        },
+        "evidence": {
+          "verified": true,
+          "repository": "https://github.com/rmiravalles/ollama-local-chat",
+          "revision": "7520eeafabed6572e58843dcc16430d955e8c3c3",
+          "references": 12
+        },
+        "update": {
+          "status": "unavailable",
+          "installedVersion": null,
+          "availableVersion": null,
+          "releaseNotes": null,
+          "checkedAt": null,
+          "source": null,
+          "noticeRequired": false,
+          "noticeText": null,
+          "reason": "disabled"
+        }
+      }
+    },
+    "check": {
+      "status": "pass",
+      "exitCode": 0,
+      "durationMs": 180,
+      "command": [
+        "/home/rodrigo/.nvm/versions/node/v22.23.2/bin/node",
+        "/home/rodrigo/.agents/skills/archify/bin/archify.mjs",
+        "check",
+        "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+        "--require-provenance"
+      ],
+      "receipt": {
+        "ok": true,
+        "file": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+        "artifact": {
+          "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+          "bytes": 943431
+        },
+        "checks": [
+          {
+            "name": "single_svg",
+            "ok": true,
+            "details": [
+              "found 1 <svg> block(s)"
+            ]
+          },
+          {
+            "name": "finite_svg",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "orthogonal_arrows",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "label_route_clearance",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "relationship_crossings",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "relationship_corridors",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "container_border_runs",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "route_rhythm",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "legend_clearance",
+            "ok": true,
+            "details": []
+          }
+        ],
+        "composition": {
+          "schemaVersion": 1,
+          "profile": "showcase",
+          "status": "pass",
+          "summary": {
+            "errors": 0,
+            "warnings": 0
+          },
+          "metrics": {
+            "properCrossings": 0,
+            "resolvedCrossovers": 0,
+            "ambiguousCorridors": 0,
+            "arrowheadCollisions": 0,
+            "containerBorderRuns": 0,
+            "labelRouteClearanceIssues": 0,
+            "labelCanvasOverflowIssues": 0,
+            "minLabelRouteClearance": 105.4,
+            "desktopReadabilityIssues": 0,
+            "viewportHeightIssues": 0,
+            "minProjectedNodeTextPx": 9.356136820925553,
+            "maxBends": 1,
+            "routesOverSuggestedBends": 0,
+            "maxStretch": 1,
+            "routesOverSuggestedStretch": 0,
+            "minSegmentPx": 88.1,
+            "minInteriorSegmentPx": null,
+            "shortSegmentCount": 0,
+            "shortEndpointSegmentCount": 0,
+            "shortInteriorSegmentCount": 0,
+            "microSegmentCount": 0
+          },
+          "suggestedLimits": {
+            "bendsPerRelationship": 2,
+            "stretch": 1.35,
+            "segmentPx": 16,
+            "microSegmentPx": 8
+          },
+          "routeReview": {
+            "crossings": [],
+            "detours": []
+          },
+          "leadingSpace": {
+            "measured": true,
+            "emptyTopPx": 48,
+            "emptyTopRatio": 0.145,
+            "occupiedTop": 48,
+            "viewBoxTop": 0,
+            "canvasHeight": 332,
+            "typicalNodeHeight": 60,
+            "reviewSuggested": false
+          },
+          "desktopReadability": {
+            "budgetBasis": "recognized-declared-wide",
+            "readerContract": "declared-wide-v1",
+            "availableDiagramWidth": 930,
+            "actualBudgetPx": 930,
+            "actualReaderWidth": 960,
+            "desiredReaderWidth": 960,
+            "viewportCap": 1376,
+            "limit": "source-size",
+            "requestedTargetPx": 7.5,
+            "requestedTargetMet": true,
+            "hardFloorPx": 6,
+            "hardFloorMet": true,
+            "minimumOwner": {
+              "kind": "edge",
+              "id": "browser-flask",
+              "from": "browser",
+              "to": "flask"
+            },
+            "minimumSourceTextPx": 10,
+            "minimumProjectedTextPx": 9.356136820925553,
+            "semanticTextCount": 14
+          },
+          "issues": []
+        },
+        "provenance": "current",
+        "deliveryReceiptId": "e6081d42-83d2-44bc-9c44-3df1a847f66f"
+      }
+    },
+    "browser-check": {
+      "status": "skipped",
+      "exitCode": 2,
+      "durationMs": 28,
+      "command": [
+        "/home/rodrigo/.nvm/versions/node/v22.23.2/bin/node",
+        "/home/rodrigo/.agents/skills/archify/bin/archify.mjs",
+        "browser-check",
+        "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+        "--json",
+        "--require-provenance"
+      ],
+      "execution": "in-process",
+      "receipt": {
+        "schemaVersion": 1,
+        "ok": false,
+        "command": "browser-check",
+        "evidenceKind": "automated-browser",
+        "status": "skipped",
+        "visualReview": "not-requested",
+        "provenance": "current",
+        "deliveryReceiptId": "e6081d42-83d2-44bc-9c44-3df1a847f66f",
+        "artifact": {
+          "path": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+          "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+          "bytes": 943431
+        },
+        "state": {
+          "detail": "read",
+          "motion": "still"
+        },
+        "chrome": {
+          "status": "unavailable",
+          "executable": null
+        },
+        "diagnostics": [
+          {
+            "code": "viewer/chrome-unavailable",
+            "severity": "warning",
+            "message": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.",
+            "subject": {
+              "artifact": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html"
+            },
+            "evidence": {
+              "executable": null
+            },
+            "supportedFixes": [
+              "set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun browser-check"
+            ]
+          }
+        ],
+        "containment": {
+          "status": "skipped",
+          "policy": "fit-or-reader-declared-readable-vertical-scroll",
+          "viewports": []
+        },
+        "themeStates": {
+          "status": "skipped",
+          "viewports": []
+        },
+        "readability": {
+          "status": "skipped",
+          "minimumProjectedNodeTextPx": 6,
+          "viewports": []
+        },
+        "viewerChrome": {
+          "status": "skipped",
+          "viewports": []
+        },
+        "captures": {
+          "status": "not-requested",
+          "screenshots": [],
+          "contactSheet": null
+        },
+        "sidecars": {
+          "receipt": "local-chat.browser-check.json",
+          "files": []
+        },
+        "error": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path."
+      }
+    }
+  },
+  "browserCheck": {
+    "requested": true,
+    "ran": false
+  },
+  "diagnostics": [
+    {
+      "code": "viewer/chrome-unavailable",
+      "severity": "warning",
+      "message": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.",
+      "subject": {
+        "artifact": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html"
+      },
+      "evidence": {
+        "executable": null
+      },
+      "supportedFixes": [
+        "set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun browser-check"
+      ]
+    }
+  ],
+  "evidence": {
+    "receipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.finalize.json",
+    "summaryReceipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.finalize-summary.json",
+    "browserCheckReceipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.browser-check.json"
+  },
+  "visualReview": "not-requested",
+  "failedStage": "browser-check",
+  "finishedAt": "2026-12-09T22:15:46.448Z",
+  "durationMs": 749,
+  "update": {
+    "status": "current",
+    "installedVersion": "3.3.5",
+    "availableVersion": "3.3.5",
+    "releaseNotes": null,
+    "checkedAt": "2026-12-09T22:15:45.775Z",
+    "source": "network",
+    "noticeRequired": false,
+    "noticeText": null
+  }
+}

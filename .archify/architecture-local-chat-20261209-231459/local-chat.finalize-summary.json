@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "finalize",
+  "status": "skipped",
+  "type": "architecture",
+  "quality": "showcase",
+  "specification": {
+    "path": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+    "sha256": "2ab88ca998fa8413fa08627e8dd42b16aa7d73c6ba1286cb58e9382f9577915d",
+    "bytes": 3845
+  },
+  "artifact": {
+    "path": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+    "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+    "bytes": 943431
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "skipped"
+  },
+  "failedStage": "browser-check",
+  "diagnostics": [
+    {
+      "code": "viewer/chrome-unavailable",
+      "severity": "warning",
+      "message": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.",
+      "subject": {
+        "artifact": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html"
+      },
+      "evidence": {
+        "executable": null
+      },
+      "supportedFixes": [
+        "set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun browser-check"
+      ]
+    }
+  ],
+  "diagnosticSummary": {
+    "total": 1,
+    "shown": 1,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.finalize.json",
+    "summaryReceipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.finalize-summary.json",
+    "browserCheckReceipt": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.browser-check.json"
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.3.5",
+    "availableVersion": "3.3.5",
+    "releaseNotes": null,
+    "checkedAt": "2026-12-09T22:15:45.775Z",
+    "source": "network",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 749,
+  "browserCheck": {
+    "requested": true,
+    "ran": false
+  }
+}

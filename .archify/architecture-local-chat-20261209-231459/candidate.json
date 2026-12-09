@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Ollama Local Chat Architecture",
+    "locale": "en",
+    "output": ".archify/architecture-local-chat-20261209-231459/local-chat.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/rmiravalles/ollama-local-chat.git",
+      "revision": "7520eeafabed6572e58843dcc16430d955e8c3c3"
+    }
+  },
+  "layout": { "mode": "auto" },
+  "components": [
+    {
+      "id": "browser",
+      "type": "frontend",
+      "label": "Browser UI",
+      "sublabel": "Forms and chat history",
+      "explanation": "The browser submits chat forms, renders sanitized assistant Markdown with code highlighting, and offers per-message copying.",
+      "sources": [
+        { "path": "templates/index.html", "line": 223, "end_line": 298 },
+        { "path": "static/chat.js", "line": 1, "end_line": 55 }
+      ]
+    },
+    {
+      "id": "flask",
+      "type": "backend",
+      "label": "Flask application",
+      "sublabel": "Loopback web server",
+      "explanation": "Loads and validates configuration, handles chat and delete requests, checks request origin, and saves completed turns only after a valid model response.",
+      "sources": [
+        { "path": "app.py", "line": 27, "end_line": 58 },
+        { "path": "app.py", "line": 112, "end_line": 154 },
+        { "path": "app.py", "line": 156, "end_line": 255 }
+      ]
+    },
+    {
+      "id": "sqlite",
+      "type": "database",
+      "label": "SQLite",
+      "sublabel": "Local chat history",
+      "explanation": "The default instance/chats.sqlite3 database stores conversations, selected model names, and messages. The database is not encrypted.",
+      "sources": [
+        { "path": "app.py", "line": 60, "end_line": 94 },
+        { "path": "app.py", "line": 213, "end_line": 242 },
+        { "path": "README.md", "line": 110, "end_line": 118 }
+      ]
+    },
+    {
+      "id": "ollama",
+      "type": "backend",
+      "label": "Ollama",
+      "sublabel": "Local API and models",
+      "explanation": "Flask calls Ollama's OpenAI-compatible API on a loopback address. Ollama can also use a cloud model if configured; the app does not prevent that.",
+      "sources": [
+        { "path": "app.py", "line": 13, "end_line": 24 },
+        { "path": "app.py", "line": 46, "end_line": 58 },
+        { "path": "README.md", "line": 17, "end_line": 28 }
+      ]
+    },
+    {
+      "id": "cloud",
+      "type": "cloud",
+      "label": "Cloud model",
+      "sublabel": "Optional provider",
+      "explanation": "Cloud models run on provider servers and receive prompts over a network connection. Local-only inference requires a local model and disabling Ollama cloud features.",
+      "sources": [
+        { "path": "README.md", "line": 17, "end_line": 28 }
+      ]
+    }
+  ],
+  "connections": [
+    { "id": "browser-flask", "from": "browser", "to": "flask", "label": "HTTP forms / pages", "variant": "emphasis" },
+    { "id": "flask-ollama", "from": "flask", "to": "ollama", "label": "Chat API", "variant": "emphasis" },
+    { "id": "flask-sqlite", "from": "flask", "to": "sqlite", "label": "Read / write" },
+    { "id": "ollama-cloud", "from": "ollama", "to": "cloud", "label": "If cloud model", "variant": "dashed" }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Chat lifecycle",
+      "items": [
+        "New chats select a base or Zen model; the choice is stored per conversation.",
+        "Successful replies and prompts are saved together. Failed requests retain the prompt for retry."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Privacy boundary",
+      "items": [
+        "Flask and its Ollama connection use loopback; a cloud model can still send prompts to its provider.",
+        "SQLite chat history is local and unencrypted."
+      ]
+    }
+  ]
+}

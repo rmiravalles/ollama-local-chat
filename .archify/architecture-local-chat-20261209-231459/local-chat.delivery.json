@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "e1278a4f-6afb-4424-ab10-2a787b533a4f",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/candidate.json",
+  "output": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-local-chat-20261209-231459/local-chat.html",
+  "specification": {
+    "sha256": "2ab88ca998fa8413fa08627e8dd42b16aa7d73c6ba1286cb58e9382f9577915d",
+    "bytes": 3845
+  },
+  "artifact": {
+    "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+    "bytes": 943431
+  }
+}
