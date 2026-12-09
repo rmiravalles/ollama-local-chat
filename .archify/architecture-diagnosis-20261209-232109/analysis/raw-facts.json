@@ -1,0 +1,3689 @@
+{
+  "schema_version": 1,
+  "repository": {
+    "revision": null,
+    "baseRevision": "0516d049d96f48882db7024b58844228445ed086",
+    "sourceKind": "working-tree",
+    "root": ".",
+    "url": "https://github.com/rmiravalles/ollama-local-chat.git",
+    "language": "py",
+    "adapter": "pyright-parser@1.1.414/python-3.14",
+    "adapterRevision": 17,
+    "snapshotId": "2c6f61540203ca4a47b31bd5f12ba2f8cbf7b23933f98843e240fbe3c1ae3dd3"
+  },
+  "files": [
+    {
+      "path": "app.py",
+      "loc": 255,
+      "role": "source",
+      "sourceText": "import ipaddress\nimport os\nimport sqlite3\nfrom pathlib import Path\nfrom urllib.parse import urlsplit\n\nimport httpx\nimport openai\nfrom dotenv import load_dotenv\nfrom flask import Flask, abort, g, redirect, render_template, request, url_for\n\n\ndef validate_local_url(value: str) -> None:\n    try:\n        url = urlsplit(value)\n        hostname = url.hostname\n        url.port\n        if not hostname or url.username or url.password or url.query or url.fragment:\n            raise ValueError\n        local = hostname.lower() == \"localhost\" or ipaddress.ip_address(hostname).is_loopback\n    except ValueError:\n        local = False\n    if not local or url.scheme not in (\"http\", \"https\"):\n        raise ValueError(\"OLLAMA_BASE_URL must use a local loopback address.\")\n\n\ndef create_app(config=None, *, ollama_client=None):\n    load_dotenv()\n    app = Flask(__name__, instance_relative_config=True)\n    app.config.from_mapping(\n        DATABASE=str(Path(app.instance_path) / \"chats.sqlite3\"),\n        OLLAMA_BASE_URL=os.getenv(\"OLLAMA_BASE_URL\"),\n        OLLAMA_MODEL_NAME=os.getenv(\"OLLAMA_MODEL_NAME\"),\n        OLLAMA_ZEN_MODEL_NAME=os.getenv(\"OLLAMA_ZEN_MODEL_NAME\", \"qwen-zen\"),\n        OLLAMA_API_KEY=os.getenv(\"OLLAMA_API_KEY\"),\n        MAX_CONTENT_LENGTH=1024 * 1024,\n        TRUSTED_HOSTS=[\"localhost\", \"127.0.0.1\", \"[::1]\"],\n    )\n    if config:\n        app.config.update(config)\n    for name in (\"OLLAMA_BASE_URL\", \"OLLAMA_MODEL_NAME\", \"OLLAMA_API_KEY\"):\n        if not app.config[name]:\n            raise RuntimeError(f\"Missing required environment variable '{name}'.\")\n    validate_local_url(app.config[\"OLLAMA_BASE_URL\"])\n\n    if ollama_client is None:\n        base_url = urlsplit(app.config[\"OLLAMA_BASE_URL\"])\n        if base_url.hostname.lower() == \"localhost\":\n            port = f\":{base_url.port}\" if base_url.port is not None else \"\"\n            base_url = base_url._replace(netloc=f\"127.0.0.1{port}\")\n        ollama_client = openai.OpenAI(\n            base_url=base_url.geturl(),\n            api_key=app.config[\"OLLAMA_API_KEY\"],\n            timeout=120.0,\n            max_retries=0,\n            http_client=httpx.Client(trust_env=False, follow_redirects=False),\n        )\n    app.extensions[\"ollama_client\"] = ollama_client\n\n    database_path = Path(app.config[\"DATABASE\"])\n    database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n    fd = os.open(database_path, os.O_CREAT | os.O_WRONLY, 0o600)\n    os.close(fd)\n    with sqlite3.connect(database_path) as db:\n        db.executescript(\n            \"\"\"\n            CREATE TABLE IF NOT EXISTS conversations (\n                id INTEGER PRIMARY KEY,\n                title TEXT NOT NULL,\n                model_name TEXT NOT NULL\n            );\n            CREATE TABLE IF NOT EXISTS messages (\n                id INTEGER PRIMARY KEY,\n                conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,\n                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),\n                content TEXT NOT NULL\n            );\n            \"\"\"\n        )\n        db.execute(\"BEGIN IMMEDIATE\")\n        columns = {row[1] for row in db.execute(\"PRAGMA table_info(conversations)\")}\n        if \"model_name\" not in columns:\n            db.execute(\"ALTER TABLE conversations ADD COLUMN model_name TEXT\")\n            db.execute(\n                \"UPDATE conversations SET model_name = ?\",\n                (app.config[\"OLLAMA_MODEL_NAME\"],),\n            )\n\n    def get_db():\n        if \"db\" not in g:\n            g.db = sqlite3.connect(app.config[\"DATABASE\"])\n            g.db.row_factory = sqlite3.Row\n            g.db.execute(\"PRAGMA foreign_keys = ON\")\n        return g.db\n\n    @app.teardown_appcontext\n    def close_db(_error):\n        db = g.pop(\"db\", None)\n        if db is not None:\n            db.close()\n\n    @app.after_request\n    def secure_response(response):\n        response.headers[\"Content-Security-Policy\"] = (\n            \"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \"\n            \"img-src 'self' data:; connect-src 'self'; object-src 'none'; \"\n            \"base-uri 'none'; frame-ancestors 'none'; form-action 'self'\"\n        )\n        response.headers[\"X-Content-Type-Options\"] = \"nosniff\"\n        return response\n\n    @app.before_request\n    def reject_cross_origin_posts():\n        if request.method == \"POST\":\n            origin = request.headers.get(\"Origin\")\n            if origin and origin != request.host_url.rstrip(\"/\"):\n                abort(403)\n\n    @app.errorhandler(sqlite3.Error)\n    def database_error(error):\n        app.logger.error(\"Chat database error: %s\", error)\n        return \"Unable to access the local chat database. Check its permissions and available space.\", 500\n\n    def render_chat(conversation_id=None, *, error=\"\", prompt=\"\", status=200):\n        db = get_db()\n        conversations = db.execute(\n            \"SELECT id, title FROM conversations ORDER BY id DESC\"\n        ).fetchall()\n        history = []\n        model_name = None\n        if conversation_id is not None:\n            conversation = db.execute(\n                \"SELECT model_name FROM conversations WHERE id = ?\", (conversation_id,)\n            ).fetchone()\n            if conversation is None:\n                abort(404)\n            model_name = conversation[\"model_name\"]\n            history = db.execute(\n                \"SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id\",\n                (conversation_id,),\n            ).fetchall()\n        return render_template(\n            \"index.html\",\n            conversations=conversations,\n            conversation_id=conversation_id,\n            chat_history=history,\n            error=error,\n            prompt=prompt,\n            model_name=model_name,\n            base_model_name=app.config[\"OLLAMA_MODEL_NAME\"],\n            zen_model_name=app.config[\"OLLAMA_ZEN_MODEL_NAME\"],\n            model_choice=request.form.get(\"model\", \"base\"),\n            base_url=app.config[\"OLLAMA_BASE_URL\"],\n        ), status\n\n    @app.route(\"/\", methods=[\"GET\", \"POST\"])\n    @app.route(\"/chat/<int:conversation_id>\", methods=[\"GET\", \"POST\"])\n    def index(conversation_id=None):\n        if request.method == \"GET\":\n            return render_chat(conversation_id)\n        if conversation_id is None:\n            model_choices = {\n                \"base\": app.config[\"OLLAMA_MODEL_NAME\"],\n                \"zen\": app.config[\"OLLAMA_ZEN_MODEL_NAME\"],\n            }\n            model_choice = request.form.get(\"model\", \"base\")\n            if model_choice not in model_choices:\n                abort(400, \"Invalid model selection.\")\n            model_name = model_choices[model_choice]\n        message = request.form.get(\"message\", \"\").strip()\n        if not message:\n            return render_chat(conversation_id, error=\"Please enter a message before sending.\")\n        db = get_db()\n        if conversation_id is not None:\n            conversation = db.execute(\n                \"SELECT model_name FROM conversations WHERE id = ?\", (conversation_id,)\n            ).fetchone()\n            if conversation is None:\n                abort(404)\n            model_name = conversation[\"model_name\"]\n            history = [dict(row) for row in db.execute(\n                \"SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id\",\n                (conversation_id,),\n            )]\n        else:\n            history = []\n        try:\n            response = ollama_client.chat.completions.create(\n                model=model_name,\n                messages=history + [{\"role\": \"user\", \"content\": message}],\n            )\n            choices = getattr(response, \"choices\", None)\n            first_message = getattr(choices[0], \"message\", None) if isinstance(choices, list) and choices else None\n            response_text = getattr(first_message, \"content\", None)\n            if not isinstance(response_text, str) or not response_text.strip():\n                raise ValueError(\"Ollama returned an empty or malformed response.\")\n        except openai.APITimeoutError:\n            app.logger.warning(\"Ollama request timed out\")\n            return render_chat(conversation_id, error=\"Ollama timed out. Please retry.\", prompt=message, status=504)\n        except openai.APIConnectionError:\n            app.logger.warning(\"Ollama is unreachable\")\n            return render_chat(conversation_id, error=\"Could not connect to Ollama. Check that it is running.\", prompt=message, status=503)\n        except openai.APIStatusError as error:\n            app.logger.warning(\"Ollama returned HTTP %s\", error.status_code)\n            return render_chat(conversation_id, error=\"Ollama could not generate a response. Check the selected model.\", prompt=message, status=502)\n        except openai.APIError:\n            app.logger.exception(\"Ollama returned an invalid response\")\n            return render_chat(conversation_id, error=\"Ollama returned an invalid response. Please retry.\", prompt=message, status=502)\n        except ValueError:\n            app.logger.warning(\"Ollama returned an empty or malformed response\")\n            return render_chat(conversation_id, error=\"Ollama returned an empty or invalid response. Please retry.\", prompt=message, status=502)\n\n        with db:\n            db.execute(\"BEGIN IMMEDIATE\")\n            if conversation_id is None:\n                conversation_id = db.execute(\n                    \"INSERT INTO conversations (title, model_name) VALUES (?, ?)\",\n                    (message[:80], model_name),\n                ).lastrowid\n            else:\n                current = [dict(row) for row in db.execute(\n                    \"SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id\",\n                    (conversation_id,),\n                )]\n                if current != history or not db.execute(\n                    \"SELECT id FROM conversations WHERE id = ?\", (conversation_id,)\n                ).fetchone():\n                    return render_chat(None, error=\"Conversation changed while generating. Please retry.\", prompt=message, status=409)\n            db.executemany(\n                \"INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)\",\n                [(conversation_id, \"user\", message), (conversation_id, \"assistant\", response_text)],\n            )\n        return redirect(url_for(\"index\", conversation_id=conversation_id))\n\n    @app.post(\"/chat/<int:conversation_id>/delete\")\n    def delete_conversation(conversation_id):\n        db = get_db()\n        with db:\n            cursor = db.execute(\"DELETE FROM conversations WHERE id = ?\", (conversation_id,))\n        if not cursor.rowcount:\n            abort(404)\n        return redirect(url_for(\"index\"))\n\n    return app\n\n\nif __name__ == \"__main__\":\n    app = create_app()\n    try:\n        models = app.extensions[\"ollama_client\"].models.list()\n    except openai.APIError as error:\n        raise SystemExit(f\"Could not connect to Ollama: {error}\") from error\n    if app.config[\"OLLAMA_MODEL_NAME\"] not in {model.id for model in models.data}:\n        raise SystemExit(f\"Model '{app.config['OLLAMA_MODEL_NAME']}' is not available in Ollama.\")\n    app.run(host=\"127.0.0.1\", debug=False)\n"
+    },
+    {
+      "path": "tests/test_app.py",
+      "loc": 248,
+      "role": "test",
+      "sourceText": "import sqlite3\nimport tempfile\nimport unittest\nfrom pathlib import Path\nfrom types import SimpleNamespace\nfrom unittest.mock import patch\n\nimport app as chat_app\nimport httpx\n\n\nclass FakeCompletions:\n    def __init__(self):\n        self.messages = []\n        self.models = []\n        self.error = None\n\n    def create(self, *, model, messages):\n        if self.error:\n            raise self.error\n        self.messages.append(messages)\n        self.models.append(model)\n        return SimpleNamespace(\n            choices=[SimpleNamespace(message=SimpleNamespace(content=\"Local answer\"))]\n        )\n\n\nclass ChatTests(unittest.TestCase):\n    def setUp(self):\n        self.assertTrue(hasattr(chat_app, \"create_app\"), \"application factory is missing\")\n        self.directory = tempfile.TemporaryDirectory()\n        self.addCleanup(self.directory.cleanup)\n        self.database = str(Path(self.directory.name) / \"chat.sqlite3\")\n        self.completions = FakeCompletions()\n        client = SimpleNamespace(chat=SimpleNamespace(completions=self.completions))\n        self.settings = {\n            \"TESTING\": True,\n            \"DATABASE\": self.database,\n            \"OLLAMA_BASE_URL\": \"http://127.0.0.1:11434/v1\",\n            \"OLLAMA_MODEL_NAME\": \"test-model\",\n            \"OLLAMA_API_KEY\": \"ollama\",\n        }\n        self.app = chat_app.create_app(self.settings, ollama_client=client)\n        self.browser = self.app.test_client()\n\n    def test_chat_persists_across_application_restarts(self):\n        response = self.browser.post(\"/\", data={\"message\": \"First question\"})\n        self.assertEqual(response.status_code, 302)\n        location = response.headers[\"Location\"]\n        second_app = chat_app.create_app(\n            self.settings,\n            ollama_client=SimpleNamespace(chat=SimpleNamespace(completions=self.completions)),\n        )\n        response = second_app.test_client().get(location)\n        self.assertIn(b\"First question\", response.data)\n        self.assertIn(b\"Local answer\", response.data)\n        self.assertNotIn(b\"chat_history\", response.headers.get(\"Set-Cookie\", \"\").encode())\n\n    def test_multiple_conversations_and_deletion(self):\n        first = self.browser.post(\"/\", data={\"message\": \"First conversation\"}).location\n        second = self.browser.post(\"/\", data={\"message\": \"Second conversation\"}).location\n        self.assertNotEqual(first, second)\n        self.assertIn(b\"First conversation\", self.browser.get(second).data)\n        self.assertIn(b\"Second conversation\", self.browser.get(first).data)\n        self.browser.post(first + \"/delete\")\n        self.assertEqual(self.browser.get(first).status_code, 404)\n        self.assertIn(b\"Second conversation\", self.browser.get(second).data)\n\n    def test_follow_up_sends_saved_history_to_model(self):\n        location = self.browser.post(\"/\", data={\"message\": \"First\"}).location\n        self.browser.post(location, data={\"message\": \"Follow up\"})\n        self.assertEqual(\n            self.completions.messages[-1],\n            [\n                {\"role\": \"user\", \"content\": \"First\"},\n                {\"role\": \"assistant\", \"content\": \"Local answer\"},\n                {\"role\": \"user\", \"content\": \"Follow up\"},\n            ],\n        )\n\n    def test_selected_model_is_remembered_for_conversation(self):\n        response = self.browser.post(\"/\", data={\"message\": \"Hello\", \"model\": \"zen\"})\n        self.assertEqual(response.status_code, 302)\n        location = response.location\n        self.assertEqual(self.completions.models[-1], \"qwen-zen\")\n        self.assertIn(b\"qwen-zen\", self.browser.get(location).data)\n        self.browser.post(location, data={\"message\": \"Again\", \"model\": \"base\"})\n        self.assertEqual(self.completions.models[-1], \"qwen-zen\")\n        second_app = chat_app.create_app(\n            self.settings,\n            ollama_client=SimpleNamespace(chat=SimpleNamespace(completions=self.completions)),\n        )\n        second_app.test_client().post(location, data={\"message\": \"After restart\"})\n        self.assertEqual(self.completions.models[-1], \"qwen-zen\")\n\n    def test_failed_zen_request_preserves_selection_for_retry(self):\n        self.completions.error = chat_app.openai.APIConnectionError(request=None)\n        response = self.browser.post(\"/\", data={\"message\": \"Hello\", \"model\": \"zen\"})\n        self.assertEqual(response.status_code, 503)\n        self.assertIn(b'value=\"zen\" selected', response.data)\n        self.assertIn(b\"Hello\", response.data)\n\n    def test_unknown_model_selection_is_rejected(self):\n        response = self.browser.post(\"/\", data={\"message\": \"Hello\", \"model\": \"other-model\"})\n        self.assertEqual(response.status_code, 400)\n        self.assertEqual(self.completions.messages, [])\n\n    def test_existing_database_conversations_use_configured_base_model(self):\n        legacy_database = str(Path(self.directory.name) / \"legacy.sqlite3\")\n        with sqlite3.connect(legacy_database) as db:\n            db.executescript(\"\"\"\n                CREATE TABLE conversations (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n                CREATE TABLE messages (\n                    id INTEGER PRIMARY KEY,\n                    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,\n                    role TEXT NOT NULL,\n                    content TEXT NOT NULL\n                );\n                INSERT INTO conversations VALUES (1, 'Old chat');\n                INSERT INTO messages VALUES (1, 1, 'user', 'Old question');\n            \"\"\")\n        settings = {**self.settings, \"DATABASE\": legacy_database}\n        app = chat_app.create_app(\n            settings, ollama_client=SimpleNamespace(chat=SimpleNamespace(completions=self.completions))\n        )\n        response = app.test_client().post(\"/chat/1\", data={\"message\": \"Continue\"})\n        self.assertEqual(response.status_code, 302)\n        self.assertEqual(self.completions.models[-1], \"test-model\")\n        self.assertEqual(self.completions.messages[-1][0][\"content\"], \"Old question\")\n        settings[\"OLLAMA_MODEL_NAME\"] = \"new-base\"\n        restarted = chat_app.create_app(\n            settings, ollama_client=SimpleNamespace(chat=SimpleNamespace(completions=self.completions))\n        )\n        restarted.test_client().post(\"/chat/1\", data={\"message\": \"Continue again\"})\n        self.assertEqual(self.completions.models[-1], \"test-model\")\n\n    def test_failure_does_not_save_unanswered_message(self):\n        location = self.browser.post(\"/\", data={\"message\": \"Good\"}).location\n        self.completions.error = chat_app.openai.APIConnectionError(request=None)\n        response = self.browser.post(location, data={\"message\": \"Failed question\"})\n        self.assertIn(b\"Failed question\", response.data)\n        self.assertIn(b\"Ollama\", response.data)\n        self.completions.error = None\n        self.browser.post(location, data={\"message\": \"Retry\"})\n        self.assertNotIn(\"Failed question\", str(self.completions.messages[-1]))\n\n    def test_empty_message_is_rejected(self):\n        response = self.browser.post(\"/\", data={\"message\": \"  \"})\n        self.assertIn(b\"Please enter\", response.data)\n        self.assertEqual(self.completions.messages, [])\n\n    def test_remote_ollama_endpoint_is_rejected(self):\n        self.settings[\"OLLAMA_BASE_URL\"] = \"https://example.com/v1\"\n        with self.assertRaisesRegex(ValueError, \"local\"):\n            chat_app.create_app(self.settings, ollama_client=object())\n\n    def test_page_uses_only_local_assets(self):\n        response = self.browser.get(\"/\")\n        self.assertNotIn(b\"cdn.jsdelivr.net\", response.data)\n        self.assertIn(\"default-src 'self'\", response.headers[\"Content-Security-Policy\"])\n        self.assertIn(\"img-src 'self' data:\", response.headers[\"Content-Security-Policy\"])\n        for asset in (\"marked.min.js\", \"purify.min.js\", \"highlight.min.js\", \"github.min.css\"):\n            asset_response = self.browser.get(\"/static/vendor/\" + asset)\n            self.assertEqual(asset_response.status_code, 200)\n            asset_response.close()\n\n    def test_untrusted_host_is_rejected(self):\n        response = self.browser.get(\"/\", headers={\"Host\": \"attacker.example\"})\n        self.assertEqual(response.status_code, 400)\n\n    def test_cross_origin_post_is_rejected(self):\n        response = self.browser.post(\n            \"/\", data={\"message\": \"Do not send\"}, headers={\"Origin\": \"https://example.com\"}\n        )\n        self.assertEqual(response.status_code, 403)\n        self.assertEqual(self.completions.messages, [])\n\n    def test_failed_database_open_is_reported(self):\n        Path(self.database).unlink()\n        Path(self.database).mkdir()\n        response = self.browser.get(\"/\")\n        self.assertEqual(response.status_code, 500)\n        self.assertIn(b\"local chat database\", response.data)\n\n    def test_rejects_malformed_and_remote_endpoints(self):\n        for address in (\n            \"http://localhost.example.com/v1\",\n            \"http://127.0.0.1@remote.example/v1\",\n            \"http://192.168.1.1:11434/v1\",\n            \"http://[2001:db8::1]/v1\",\n            \"file:///etc/passwd\",\n        ):\n            with self.subTest(address=address), self.assertRaises(ValueError):\n                chat_app.validate_local_url(address)\n\n    def test_model_redirect_is_not_followed(self):\n        requests = []\n\n        def respond(request):\n            requests.append(str(request.url))\n            return httpx.Response(307, headers={\"Location\": \"https://remote.example/v1/chat/completions\"})\n\n        transport = httpx.MockTransport(respond)\n        with patch.object(httpx.Client, \"_init_transport\", return_value=transport):\n            app = chat_app.create_app(self.settings)\n        response = app.test_client().post(\"/\", data={\"message\": \"private text\"})\n        self.assertEqual(response.status_code, 502)\n        self.assertEqual(requests, [\"http://127.0.0.1:11434/v1/chat/completions\"])\n\n    def test_localhost_is_resolved_without_dns(self):\n        requests = []\n        transport = httpx.MockTransport(\n            lambda request: (\n                requests.append(str(request.url))\n                or httpx.Response(200, json={\n                    \"id\": \"test\", \"object\": \"chat.completion\", \"created\": 1,\n                    \"model\": \"test-model\",\n                    \"choices\": [{\"index\": 0, \"finish_reason\": \"stop\",\n                                 \"message\": {\"role\": \"assistant\", \"content\": \"Local answer\"}}],\n                })\n            )\n        )\n        self.settings[\"OLLAMA_BASE_URL\"] = \"http://localhost:11434/v1\"\n        with patch.object(httpx.Client, \"_init_transport\", return_value=transport):\n            app = chat_app.create_app(self.settings)\n        response = app.test_client().post(\"/\", data={\"message\": \"private text\"})\n        self.assertEqual(response.status_code, 302)\n        self.assertEqual(requests, [\"http://127.0.0.1:11434/v1/chat/completions\"])\n\n    def test_unexpected_api_failure_is_reported_without_losing_prompt(self):\n        request = httpx.Request(\"POST\", \"http://127.0.0.1:11434/v1/chat/completions\")\n        self.completions.error = chat_app.openai.APIError(\"invalid response\", request, body=None)\n        response = self.browser.post(\"/\", data={\"message\": \"My question\"})\n        self.assertEqual(response.status_code, 502)\n        self.assertIn(b\"My question\", response.data)\n\n    def test_malformed_model_response_is_reported_without_saving(self):\n        self.completions.create = lambda **kwargs: SimpleNamespace(\n            choices=[SimpleNamespace(message=None)]\n        )\n        response = self.browser.post(\"/\", data={\"message\": \"My question\"})\n        self.assertEqual(response.status_code, 502)\n        self.assertIn(b\"My question\", response.data)\n        self.assertNotIn(b\"/chat/\", self.browser.get(\"/\").data)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+    }
+  ],
+  "packageMarkers": [],
+  "imports": [
+    {
+      "from": "app.py",
+      "specifier": "ipaddress",
+      "kind": "static",
+      "line": 1,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "os",
+      "kind": "static",
+      "line": 2,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "sqlite3",
+      "kind": "static",
+      "line": 3,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "pathlib",
+      "kind": "static",
+      "line": 4,
+      "resolved": false,
+      "names": [
+        "Path"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "urllib.parse",
+      "kind": "static",
+      "line": 5,
+      "resolved": false,
+      "names": [
+        "urlsplit"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "httpx",
+      "kind": "static",
+      "line": 7,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "openai",
+      "kind": "static",
+      "line": 8,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "dotenv",
+      "kind": "static",
+      "line": 9,
+      "resolved": false,
+      "names": [
+        "load_dotenv"
+      ]
+    },
+    {
+      "from": "app.py",
+      "specifier": "flask",
+      "kind": "static",
+      "line": 10,
+      "resolved": false,
+      "names": [
+        "Flask",
+        "abort",
+        "g",
+        "redirect",
+        "render_template",
+        "request",
+        "url_for"
+      ]
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "sqlite3",
+      "kind": "static",
+      "line": 1,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "tempfile",
+      "kind": "static",
+      "line": 2,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "unittest",
+      "kind": "static",
+      "line": 3,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "pathlib",
+      "kind": "static",
+      "line": 4,
+      "resolved": false,
+      "names": [
+        "Path"
+      ]
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "types",
+      "kind": "static",
+      "line": 5,
+      "resolved": false,
+      "names": [
+        "SimpleNamespace"
+      ]
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "unittest.mock",
+      "kind": "static",
+      "line": 6,
+      "resolved": false,
+      "names": [
+        "patch"
+      ]
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "app",
+      "kind": "static",
+      "line": 8,
+      "resolved": true,
+      "names": [
+        "*"
+      ],
+      "to": "app.py"
+    },
+    {
+      "from": "tests/test_app.py",
+      "specifier": "httpx",
+      "kind": "static",
+      "line": 9,
+      "resolved": false,
+      "names": [
+        "*"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "file": "app.py",
+      "name": "ipaddress",
+      "kind": "import",
+      "line": 1
+    },
+    {
+      "file": "app.py",
+      "name": "os",
+      "kind": "import",
+      "line": 2
+    },
+    {
+      "file": "app.py",
+      "name": "sqlite3",
+      "kind": "import",
+      "line": 3
+    },
+    {
+      "file": "app.py",
+      "name": "Path",
+      "kind": "import",
+      "line": 4
+    },
+    {
+      "file": "app.py",
+      "name": "urlsplit",
+      "kind": "import",
+      "line": 5
+    },
+    {
+      "file": "app.py",
+      "name": "httpx",
+      "kind": "import",
+      "line": 7
+    },
+    {
+      "file": "app.py",
+      "name": "openai",
+      "kind": "import",
+      "line": 8
+    },
+    {
+      "file": "app.py",
+      "name": "load_dotenv",
+      "kind": "import",
+      "line": 9
+    },
+    {
+      "file": "app.py",
+      "name": "Flask",
+      "kind": "import",
+      "line": 10
+    },
+    {
+      "file": "app.py",
+      "name": "abort",
+      "kind": "import",
+      "line": 10
+    },
+    {
+      "file": "app.py",
+      "name": "g",
+      "kind": "import",
+      "line": 10
+    },
+    {
+      "file": "app.py",
+      "name": "redirect",
+      "kind": "import",
+      "line": 10
+    },
+    {
+      "file": "app.py",
+      "name": "render_template",
+      "kind": "import",
+      "line": 10
+    },
+    {
+      "file": "app.py",
+      "name": "request",
+      "kind": "import",
+      "line": 10
+    },
+    {
+      "file": "app.py",
+      "name": "url_for",
+      "kind": "import",
+      "line": 10
+    },
+    {
+      "file": "app.py",
+      "name": "validate_local_url",
+      "kind": "function",
+      "line": 13
+    },
+    {
+      "file": "app.py",
+      "name": "create_app",
+      "kind": "function",
+      "line": 27
+    },
+    {
+      "file": "app.py",
+      "name": "app",
+      "kind": "variable",
+      "line": 248
+    },
+    {
+      "file": "app.py",
+      "name": "models",
+      "kind": "variable",
+      "line": 250
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "sqlite3",
+      "kind": "import",
+      "line": 1
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "tempfile",
+      "kind": "import",
+      "line": 2
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "unittest",
+      "kind": "import",
+      "line": 3
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "Path",
+      "kind": "import",
+      "line": 4
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "SimpleNamespace",
+      "kind": "import",
+      "line": 5
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "patch",
+      "kind": "import",
+      "line": 6
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "chat_app",
+      "kind": "import",
+      "line": 8
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "httpx",
+      "kind": "import",
+      "line": 9
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "FakeCompletions",
+      "kind": "class",
+      "line": 12
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "ChatTests",
+      "kind": "class",
+      "line": 28
+    }
+  ],
+  "functions": [
+    {
+      "file": "app.py",
+      "name": "validate_local_url",
+      "qualname": "validate_local_url",
+      "line": 13,
+      "endLine": 24,
+      "sourceRange": {
+        "line": 13,
+        "column": 1,
+        "endLine": 24,
+        "endColumn": 79,
+        "sha256": "ba6e3c9adac4a52e4e62418b11aa09c5afc0761a64dca33d5ed403d6c25bf782"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 13,
+          "column": 1,
+          "endLine": 24,
+          "endColumn": 79,
+          "sha256": "ba6e3c9adac4a52e4e62418b11aa09c5afc0761a64dca33d5ed403d6c25bf782"
+        }
+      },
+      "complexity": 10,
+      "nesting": 2,
+      "deepestLine": 18
+    },
+    {
+      "file": "app.py",
+      "name": "create_app",
+      "qualname": "create_app",
+      "line": 27,
+      "endLine": 244,
+      "sourceRange": {
+        "line": 27,
+        "column": 1,
+        "endLine": 244,
+        "endColumn": 15,
+        "sha256": "100ea7480b39f356ca28eaf97af60245d925a05db320436e55e0c5285917ab30"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 27,
+          "column": 1,
+          "endLine": 244,
+          "endColumn": 15,
+          "sha256": "100ea7480b39f356ca28eaf97af60245d925a05db320436e55e0c5285917ab30"
+        }
+      },
+      "complexity": 9,
+      "nesting": 2,
+      "deepestLine": 42
+    },
+    {
+      "file": "app.py",
+      "name": "get_db",
+      "qualname": "create_app.<locals>.get_db",
+      "line": 89,
+      "endLine": 94,
+      "sourceRange": {
+        "line": 89,
+        "column": 5,
+        "endLine": 94,
+        "endColumn": 20,
+        "sha256": "ab80549431171071efe89710199e5c5954c008d8f233501279fb00e54c248fee"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 89,
+          "column": 5,
+          "endLine": 94,
+          "endColumn": 20,
+          "sha256": "ab80549431171071efe89710199e5c5954c008d8f233501279fb00e54c248fee"
+        }
+      },
+      "complexity": 2,
+      "nesting": 1,
+      "deepestLine": 90
+    },
+    {
+      "file": "app.py",
+      "name": "close_db",
+      "qualname": "create_app.<locals>.close_db",
+      "line": 97,
+      "endLine": 100,
+      "sourceRange": {
+        "line": 97,
+        "column": 5,
+        "endLine": 100,
+        "endColumn": 23,
+        "sha256": "5df2cbc787415a17d0198da803ddff070e7de8f149ef78fd49b63c52a7d243e8"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 96,
+          "column": 5,
+          "endLine": 100,
+          "endColumn": 23,
+          "sha256": "9980f5104dc70ecf87c999604f4802d5a06bfa4d79fc431b0c99e202dc0265f7"
+        }
+      },
+      "complexity": 2,
+      "nesting": 1,
+      "deepestLine": 99
+    },
+    {
+      "file": "app.py",
+      "name": "secure_response",
+      "qualname": "create_app.<locals>.secure_response",
+      "line": 103,
+      "endLine": 110,
+      "sourceRange": {
+        "line": 103,
+        "column": 5,
+        "endLine": 110,
+        "endColumn": 24,
+        "sha256": "1d21f4b85ac00acedf5f469bd9d9ed5b9e6e0306b25bece180df2e8645261f2b"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 102,
+          "column": 5,
+          "endLine": 110,
+          "endColumn": 24,
+          "sha256": "0201b65b884b68ebb70dfa09b2c541177e13dac98c73f5c0bdb13ba4b927730a"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 103
+    },
+    {
+      "file": "app.py",
+      "name": "reject_cross_origin_posts",
+      "qualname": "create_app.<locals>.reject_cross_origin_posts",
+      "line": 113,
+      "endLine": 117,
+      "sourceRange": {
+        "line": 113,
+        "column": 5,
+        "endLine": 117,
+        "endColumn": 27,
+        "sha256": "65853aa255068b1e73a86d4e9866e3b2c1e1d26fcbdbf419259814ed24141a6b"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 112,
+          "column": 5,
+          "endLine": 117,
+          "endColumn": 27,
+          "sha256": "275cffb65e2b88b75a3f5b864a2bd69395ccd6658addb8b3a81f2eb425125860"
+        }
+      },
+      "complexity": 4,
+      "nesting": 2,
+      "deepestLine": 116
+    },
+    {
+      "file": "app.py",
+      "name": "database_error",
+      "qualname": "create_app.<locals>.database_error",
+      "line": 120,
+      "endLine": 122,
+      "sourceRange": {
+        "line": 120,
+        "column": 5,
+        "endLine": 122,
+        "endColumn": 107,
+        "sha256": "6a8187e5e9f40a6b6e3bfc7f448c819206699ecddc53377e7641972b2474b72f"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 119,
+          "column": 5,
+          "endLine": 122,
+          "endColumn": 107,
+          "sha256": "05447f324105ed3035077517ffb3003e613c4184f03a108ea9e632c199a695f8"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 120
+    },
+    {
+      "file": "app.py",
+      "name": "render_chat",
+      "qualname": "create_app.<locals>.render_chat",
+      "line": 124,
+      "endLine": 154,
+      "sourceRange": {
+        "line": 124,
+        "column": 5,
+        "endLine": 154,
+        "endColumn": 18,
+        "sha256": "9d7188f2790ab8bacd0e6d98be02aedd421d4ed94c6e3effa79b091f7f6ce746"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 124,
+          "column": 5,
+          "endLine": 154,
+          "endColumn": 18,
+          "sha256": "9d7188f2790ab8bacd0e6d98be02aedd421d4ed94c6e3effa79b091f7f6ce746"
+        }
+      },
+      "complexity": 3,
+      "nesting": 2,
+      "deepestLine": 135
+    },
+    {
+      "file": "app.py",
+      "name": "index",
+      "qualname": "create_app.<locals>.index",
+      "line": 158,
+      "endLine": 233,
+      "sourceRange": {
+        "line": 158,
+        "column": 5,
+        "endLine": 233,
+        "endColumn": 75,
+        "sha256": "40e22dd253a1a83b4df8f4da5050f0bb30bd55153cf8409bd75c8e43751656e1"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 156,
+          "column": 5,
+          "endLine": 233,
+          "endColumn": 75,
+          "sha256": "2fe42a98966b812e01b55bf88254bdbcf7255687b456d08c94de703b423fb1af"
+        }
+      },
+      "complexity": 21,
+      "nesting": 3,
+      "deepestLine": 225
+    },
+    {
+      "file": "app.py",
+      "name": "delete_conversation",
+      "qualname": "create_app.<locals>.delete_conversation",
+      "line": 236,
+      "endLine": 242,
+      "sourceRange": {
+        "line": 236,
+        "column": 5,
+        "endLine": 242,
+        "endColumn": 42,
+        "sha256": "a123823b74dd9508c6f698e1db6b037a0cb28869fea9311b2cccbbf265c549fb"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 235,
+          "column": 5,
+          "endLine": 242,
+          "endColumn": 42,
+          "sha256": "46a738fab0389b4cfe8f2d348b87bf0b1926e1a78cd5c55e3932e01f8b8fceb6"
+        }
+      },
+      "complexity": 2,
+      "nesting": 1,
+      "deepestLine": 238
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "__init__",
+      "qualname": "FakeCompletions.__init__",
+      "line": 13,
+      "endLine": 16,
+      "sourceRange": {
+        "line": 13,
+        "column": 5,
+        "endLine": 16,
+        "endColumn": 26,
+        "sha256": "3533e40531852ea97a2a6df341e0fb7ee0cb516e91f95812bd9eee42e736846c"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 13,
+          "column": 5,
+          "endLine": 16,
+          "endColumn": 26,
+          "sha256": "3533e40531852ea97a2a6df341e0fb7ee0cb516e91f95812bd9eee42e736846c"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 13
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "create",
+      "qualname": "FakeCompletions.create",
+      "line": 18,
+      "endLine": 25,
+      "sourceRange": {
+        "line": 18,
+        "column": 5,
+        "endLine": 25,
+        "endColumn": 10,
+        "sha256": "b546e3264bf71c27ac286aa97ab7105201e9718c2f546d669f85bed0e9e3f932"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 18,
+          "column": 5,
+          "endLine": 25,
+          "endColumn": 10,
+          "sha256": "b546e3264bf71c27ac286aa97ab7105201e9718c2f546d669f85bed0e9e3f932"
+        }
+      },
+      "complexity": 2,
+      "nesting": 1,
+      "deepestLine": 19
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "setUp",
+      "qualname": "ChatTests.setUp",
+      "line": 29,
+      "endLine": 44,
+      "sourceRange": {
+        "line": 29,
+        "column": 5,
+        "endLine": 44,
+        "endColumn": 46,
+        "sha256": "2d0a6445656e24d2c0f0fcff4a1e2f9142f5df82a8106a74f558d07caf90b953"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 29,
+          "column": 5,
+          "endLine": 44,
+          "endColumn": 46,
+          "sha256": "2d0a6445656e24d2c0f0fcff4a1e2f9142f5df82a8106a74f558d07caf90b953"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 29
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_chat_persists_across_application_restarts",
+      "qualname": "ChatTests.test_chat_persists_across_application_restarts",
+      "line": 46,
+      "endLine": 57,
+      "sourceRange": {
+        "line": 46,
+        "column": 5,
+        "endLine": 57,
+        "endColumn": 91,
+        "sha256": "eb9e7c628ee126c0670a782a35a5d832ea8901533de4b87c148564b5106dc54b"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 46,
+          "column": 5,
+          "endLine": 57,
+          "endColumn": 91,
+          "sha256": "eb9e7c628ee126c0670a782a35a5d832ea8901533de4b87c148564b5106dc54b"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 46
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_multiple_conversations_and_deletion",
+      "qualname": "ChatTests.test_multiple_conversations_and_deletion",
+      "line": 59,
+      "endLine": 67,
+      "sourceRange": {
+        "line": 59,
+        "column": 5,
+        "endLine": 67,
+        "endColumn": 77,
+        "sha256": "3ff6a1896c3fca086fe053f39cf570d8c3931193ccdcfa9d2360c5be35f04050"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 59,
+          "column": 5,
+          "endLine": 67,
+          "endColumn": 77,
+          "sha256": "3ff6a1896c3fca086fe053f39cf570d8c3931193ccdcfa9d2360c5be35f04050"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 59
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_follow_up_sends_saved_history_to_model",
+      "qualname": "ChatTests.test_follow_up_sends_saved_history_to_model",
+      "line": 69,
+      "endLine": 79,
+      "sourceRange": {
+        "line": 69,
+        "column": 5,
+        "endLine": 79,
+        "endColumn": 10,
+        "sha256": "b267c612371da479689c84315fbd1d696b5c3bf2ce6959ec6770fcc49d707d61"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 69,
+          "column": 5,
+          "endLine": 79,
+          "endColumn": 10,
+          "sha256": "b267c612371da479689c84315fbd1d696b5c3bf2ce6959ec6770fcc49d707d61"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 69
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_selected_model_is_remembered_for_conversation",
+      "qualname": "ChatTests.test_selected_model_is_remembered_for_conversation",
+      "line": 81,
+      "endLine": 94,
+      "sourceRange": {
+        "line": 81,
+        "column": 5,
+        "endLine": 94,
+        "endColumn": 66,
+        "sha256": "1dc925699f907c4ac717ccb0e41c7d62e52a759393535433c7ef359eecb8833a"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 81,
+          "column": 5,
+          "endLine": 94,
+          "endColumn": 66,
+          "sha256": "1dc925699f907c4ac717ccb0e41c7d62e52a759393535433c7ef359eecb8833a"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 81
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_failed_zen_request_preserves_selection_for_retry",
+      "qualname": "ChatTests.test_failed_zen_request_preserves_selection_for_retry",
+      "line": 96,
+      "endLine": 101,
+      "sourceRange": {
+        "line": 96,
+        "column": 5,
+        "endLine": 101,
+        "endColumn": 47,
+        "sha256": "6fee6b3c7bb8416b61850f42fb086895101dec441ef014fa1b6d274df8533a29"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 96,
+          "column": 5,
+          "endLine": 101,
+          "endColumn": 47,
+          "sha256": "6fee6b3c7bb8416b61850f42fb086895101dec441ef014fa1b6d274df8533a29"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 96
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_unknown_model_selection_is_rejected",
+      "qualname": "ChatTests.test_unknown_model_selection_is_rejected",
+      "line": 103,
+      "endLine": 106,
+      "sourceRange": {
+        "line": 103,
+        "column": 5,
+        "endLine": 106,
+        "endColumn": 56,
+        "sha256": "797c1cca41b0909a5d9b5812a04cd1153bceaa2dc360a2a432c1288a10b3781c"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 103,
+          "column": 5,
+          "endLine": 106,
+          "endColumn": 56,
+          "sha256": "797c1cca41b0909a5d9b5812a04cd1153bceaa2dc360a2a432c1288a10b3781c"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 103
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_existing_database_conversations_use_configured_base_model",
+      "qualname": "ChatTests.test_existing_database_conversations_use_configured_base_model",
+      "line": 108,
+      "endLine": 135,
+      "sourceRange": {
+        "line": 108,
+        "column": 5,
+        "endLine": 135,
+        "endColumn": 68,
+        "sha256": "551fc8045f559e9454e79ea5110142f208b918554d41e0949b8b06f1208b719f"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 108,
+          "column": 5,
+          "endLine": 135,
+          "endColumn": 68,
+          "sha256": "551fc8045f559e9454e79ea5110142f208b918554d41e0949b8b06f1208b719f"
+        }
+      },
+      "complexity": 1,
+      "nesting": 1,
+      "deepestLine": 110
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_failure_does_not_save_unanswered_message",
+      "qualname": "ChatTests.test_failure_does_not_save_unanswered_message",
+      "line": 137,
+      "endLine": 145,
+      "sourceRange": {
+        "line": 137,
+        "column": 5,
+        "endLine": 145,
+        "endColumn": 80,
+        "sha256": "a2ac55b7af744fb543b2853c0dbaa304f01f4537d4d35d524783f51d47460991"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 137,
+          "column": 5,
+          "endLine": 145,
+          "endColumn": 80,
+          "sha256": "a2ac55b7af744fb543b2853c0dbaa304f01f4537d4d35d524783f51d47460991"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 137
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_empty_message_is_rejected",
+      "qualname": "ChatTests.test_empty_message_is_rejected",
+      "line": 147,
+      "endLine": 150,
+      "sourceRange": {
+        "line": 147,
+        "column": 5,
+        "endLine": 150,
+        "endColumn": 56,
+        "sha256": "fbb780e51ccf98cdd422f7b88e0e1a4df0c46bc82815662fda3528aebaaa7e7b"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 147,
+          "column": 5,
+          "endLine": 150,
+          "endColumn": 56,
+          "sha256": "fbb780e51ccf98cdd422f7b88e0e1a4df0c46bc82815662fda3528aebaaa7e7b"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 147
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_remote_ollama_endpoint_is_rejected",
+      "qualname": "ChatTests.test_remote_ollama_endpoint_is_rejected",
+      "line": 152,
+      "endLine": 155,
+      "sourceRange": {
+        "line": 152,
+        "column": 5,
+        "endLine": 155,
+        "endColumn": 71,
+        "sha256": "4361d5a0e649e9787114aba0ff5d653f3a3b7425579cf0436940ef0b2e414b05"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 152,
+          "column": 5,
+          "endLine": 155,
+          "endColumn": 71,
+          "sha256": "4361d5a0e649e9787114aba0ff5d653f3a3b7425579cf0436940ef0b2e414b05"
+        }
+      },
+      "complexity": 1,
+      "nesting": 1,
+      "deepestLine": 154
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_page_uses_only_local_assets",
+      "qualname": "ChatTests.test_page_uses_only_local_assets",
+      "line": 157,
+      "endLine": 165,
+      "sourceRange": {
+        "line": 157,
+        "column": 5,
+        "endLine": 165,
+        "endColumn": 35,
+        "sha256": "7a0ed1b7b4037946224bacd11bb10995bfc56b606a3db669bc4c8c17d11e68ec"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 157,
+          "column": 5,
+          "endLine": 165,
+          "endColumn": 35,
+          "sha256": "7a0ed1b7b4037946224bacd11bb10995bfc56b606a3db669bc4c8c17d11e68ec"
+        }
+      },
+      "complexity": 2,
+      "nesting": 1,
+      "deepestLine": 162
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_untrusted_host_is_rejected",
+      "qualname": "ChatTests.test_untrusted_host_is_rejected",
+      "line": 167,
+      "endLine": 169,
+      "sourceRange": {
+        "line": 167,
+        "column": 5,
+        "endLine": 169,
+        "endColumn": 52,
+        "sha256": "225c58d399baa3746ebeeeb9ea86d9cda54f5af5c4687f64d45d615c41c07ac7"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 167,
+          "column": 5,
+          "endLine": 169,
+          "endColumn": 52,
+          "sha256": "225c58d399baa3746ebeeeb9ea86d9cda54f5af5c4687f64d45d615c41c07ac7"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 167
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_cross_origin_post_is_rejected",
+      "qualname": "ChatTests.test_cross_origin_post_is_rejected",
+      "line": 171,
+      "endLine": 176,
+      "sourceRange": {
+        "line": 171,
+        "column": 5,
+        "endLine": 176,
+        "endColumn": 56,
+        "sha256": "567790dff07eb382971cd3a9b716be70785cc8fe8570332c404886a761799058"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 171,
+          "column": 5,
+          "endLine": 176,
+          "endColumn": 56,
+          "sha256": "567790dff07eb382971cd3a9b716be70785cc8fe8570332c404886a761799058"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 171
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_failed_database_open_is_reported",
+      "qualname": "ChatTests.test_failed_database_open_is_reported",
+      "line": 178,
+      "endLine": 183,
+      "sourceRange": {
+        "line": 178,
+        "column": 5,
+        "endLine": 183,
+        "endColumn": 61,
+        "sha256": "7af5d212e41009af249aeacfc02dc88ecf7c00e256e6b597e6cfc8f7dc959db1"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 178,
+          "column": 5,
+          "endLine": 183,
+          "endColumn": 61,
+          "sha256": "7af5d212e41009af249aeacfc02dc88ecf7c00e256e6b597e6cfc8f7dc959db1"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 178
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_rejects_malformed_and_remote_endpoints",
+      "qualname": "ChatTests.test_rejects_malformed_and_remote_endpoints",
+      "line": 185,
+      "endLine": 194,
+      "sourceRange": {
+        "line": 185,
+        "column": 5,
+        "endLine": 194,
+        "endColumn": 53,
+        "sha256": "151e5c1ac9c6a527be834656acf41d45a44f518380f9ad47f829cfe112d78996"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 185,
+          "column": 5,
+          "endLine": 194,
+          "endColumn": 53,
+          "sha256": "151e5c1ac9c6a527be834656acf41d45a44f518380f9ad47f829cfe112d78996"
+        }
+      },
+      "complexity": 2,
+      "nesting": 2,
+      "deepestLine": 193
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_model_redirect_is_not_followed",
+      "qualname": "ChatTests.test_model_redirect_is_not_followed",
+      "line": 196,
+      "endLine": 208,
+      "sourceRange": {
+        "line": 196,
+        "column": 5,
+        "endLine": 208,
+        "endColumn": 83,
+        "sha256": "3a4ec626370a7cb98f40ac638f4cd885c6f2bd0dca678452e9d540adc64158c5"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 196,
+          "column": 5,
+          "endLine": 208,
+          "endColumn": 83,
+          "sha256": "3a4ec626370a7cb98f40ac638f4cd885c6f2bd0dca678452e9d540adc64158c5"
+        }
+      },
+      "complexity": 1,
+      "nesting": 1,
+      "deepestLine": 204
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "respond",
+      "qualname": "ChatTests.test_model_redirect_is_not_followed.<locals>.respond",
+      "line": 199,
+      "endLine": 201,
+      "sourceRange": {
+        "line": 199,
+        "column": 9,
+        "endLine": 201,
+        "endColumn": 107,
+        "sha256": "82d7455902648020eeefecc6a46efec209099df2ccadea8d8d81041315d27552"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 199,
+          "column": 9,
+          "endLine": 201,
+          "endColumn": 107,
+          "sha256": "82d7455902648020eeefecc6a46efec209099df2ccadea8d8d81041315d27552"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 199
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_localhost_is_resolved_without_dns",
+      "qualname": "ChatTests.test_localhost_is_resolved_without_dns",
+      "line": 210,
+      "endLine": 228,
+      "sourceRange": {
+        "line": 210,
+        "column": 5,
+        "endLine": 228,
+        "endColumn": 83,
+        "sha256": "a038e2cc54301f8bfa2535f0df01f340695fbfd9c5be8dc07255a039f283ef68"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 210,
+          "column": 5,
+          "endLine": 228,
+          "endColumn": 83,
+          "sha256": "a038e2cc54301f8bfa2535f0df01f340695fbfd9c5be8dc07255a039f283ef68"
+        }
+      },
+      "complexity": 2,
+      "nesting": 1,
+      "deepestLine": 224
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_unexpected_api_failure_is_reported_without_losing_prompt",
+      "qualname": "ChatTests.test_unexpected_api_failure_is_reported_without_losing_prompt",
+      "line": 230,
+      "endLine": 235,
+      "sourceRange": {
+        "line": 230,
+        "column": 5,
+        "endLine": 235,
+        "endColumn": 53,
+        "sha256": "4205d7867bf85ac7ffa9980bcdbc1b5117231c2e541d3539fd8ff7c4186e361d"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 230,
+          "column": 5,
+          "endLine": 235,
+          "endColumn": 53,
+          "sha256": "4205d7867bf85ac7ffa9980bcdbc1b5117231c2e541d3539fd8ff7c4186e361d"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 230
+    },
+    {
+      "file": "tests/test_app.py",
+      "name": "test_malformed_model_response_is_reported_without_saving",
+      "qualname": "ChatTests.test_malformed_model_response_is_reported_without_saving",
+      "line": 237,
+      "endLine": 244,
+      "sourceRange": {
+        "line": 237,
+        "column": 5,
+        "endLine": 244,
+        "endColumn": 64,
+        "sha256": "c1027baf7a523cd89593a10c91084f78ebe4336d646f30f892be696b4f4b950b"
+      },
+      "definition": {
+        "kind": "FunctionDef",
+        "sourceRange": {
+          "line": 237,
+          "column": 5,
+          "endLine": 244,
+          "endColumn": 64,
+          "sha256": "c1027baf7a523cd89593a10c91084f78ebe4336d646f30f892be696b4f4b950b"
+        }
+      },
+      "complexity": 1,
+      "nesting": 0,
+      "deepestLine": 237
+    }
+  ],
+  "callModel": "python-source-v3",
+  "calls": [
+    {
+      "file": "app.py",
+      "line": 15,
+      "column": 15,
+      "endLine": 15,
+      "endColumn": 30,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 20,
+      "column": 17,
+      "endLine": 20,
+      "endColumn": 33,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 20,
+      "column": 52,
+      "endLine": 20,
+      "endColumn": 82,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 24,
+      "column": 15,
+      "endLine": 24,
+      "endColumn": 79,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 28,
+      "column": 5,
+      "endLine": 28,
+      "endColumn": 18,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 29,
+      "column": 11,
+      "endLine": 29,
+      "endColumn": 57,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 30,
+      "column": 5,
+      "endLine": 38,
+      "endColumn": 6,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 31,
+      "column": 18,
+      "endLine": 31,
+      "endColumn": 64,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 31,
+      "column": 22,
+      "endLine": 31,
+      "endColumn": 45,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 32,
+      "column": 25,
+      "endLine": 32,
+      "endColumn": 53,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 33,
+      "column": 27,
+      "endLine": 33,
+      "endColumn": 57,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 34,
+      "column": 31,
+      "endLine": 34,
+      "endColumn": 77,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 35,
+      "column": 24,
+      "endLine": 35,
+      "endColumn": 51,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 40,
+      "column": 9,
+      "endLine": 40,
+      "endColumn": 34,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 43,
+      "column": 19,
+      "endLine": 43,
+      "endColumn": 83,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 44,
+      "column": 5,
+      "endLine": 44,
+      "endColumn": 54,
+      "resolution": "same-file-function",
+      "target": {
+        "name": "validate_local_url",
+        "line": 13,
+        "column": 1
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 47,
+      "column": 20,
+      "endLine": 47,
+      "endColumn": 59,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 48,
+      "column": 12,
+      "endLine": 48,
+      "endColumn": 37,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 50,
+      "column": 24,
+      "endLine": 50,
+      "endColumn": 68,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 51,
+      "column": 25,
+      "endLine": 57,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 52,
+      "column": 22,
+      "endLine": 52,
+      "endColumn": 39,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 56,
+      "column": 25,
+      "endLine": 56,
+      "endColumn": 78,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 60,
+      "column": 21,
+      "endLine": 60,
+      "endColumn": 49,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 61,
+      "column": 5,
+      "endLine": 61,
+      "endColumn": 72,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 62,
+      "column": 10,
+      "endLine": 62,
+      "endColumn": 65,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 63,
+      "column": 5,
+      "endLine": 63,
+      "endColumn": 17,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 64,
+      "column": 10,
+      "endLine": 64,
+      "endColumn": 40,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 65,
+      "column": 9,
+      "endLine": 79,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 80,
+      "column": 9,
+      "endLine": 80,
+      "endColumn": 38,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 81,
+      "column": 38,
+      "endLine": 81,
+      "endColumn": 84,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 83,
+      "column": 13,
+      "endLine": 83,
+      "endColumn": 79,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 84,
+      "column": 13,
+      "endLine": 87,
+      "endColumn": 14,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 91,
+      "column": 20,
+      "endLine": 91,
+      "endColumn": 59,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 93,
+      "column": 13,
+      "endLine": 93,
+      "endColumn": 53,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 98,
+      "column": 14,
+      "endLine": 98,
+      "endColumn": 31,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 100,
+      "column": 13,
+      "endLine": 100,
+      "endColumn": 23,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 115,
+      "column": 22,
+      "endLine": 115,
+      "endColumn": 51,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 116,
+      "column": 37,
+      "endLine": 116,
+      "endColumn": 65,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 117,
+      "column": 17,
+      "endLine": 117,
+      "endColumn": 27,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 119,
+      "column": 6,
+      "endLine": 119,
+      "endColumn": 37,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 121,
+      "column": 9,
+      "endLine": 121,
+      "endColumn": 59,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 125,
+      "column": 14,
+      "endLine": 125,
+      "endColumn": 22,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "get_db",
+        "line": 89,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 126,
+      "column": 25,
+      "endLine": 128,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 126,
+      "column": 25,
+      "endLine": 128,
+      "endColumn": 21,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 132,
+      "column": 28,
+      "endLine": 134,
+      "endColumn": 14,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 132,
+      "column": 28,
+      "endLine": 134,
+      "endColumn": 25,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 136,
+      "column": 17,
+      "endLine": 136,
+      "endColumn": 27,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 138,
+      "column": 23,
+      "endLine": 141,
+      "endColumn": 14,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 138,
+      "column": 23,
+      "endLine": 141,
+      "endColumn": 25,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 142,
+      "column": 16,
+      "endLine": 154,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 152,
+      "column": 26,
+      "endLine": 152,
+      "endColumn": 59,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 156,
+      "column": 6,
+      "endLine": 156,
+      "endColumn": 45,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 157,
+      "column": 6,
+      "endLine": 157,
+      "endColumn": 71,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 160,
+      "column": 20,
+      "endLine": 160,
+      "endColumn": 48,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 166,
+      "column": 28,
+      "endLine": 166,
+      "endColumn": 61,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 168,
+      "column": 17,
+      "endLine": 168,
+      "endColumn": 55,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 170,
+      "column": 19,
+      "endLine": 170,
+      "endColumn": 50,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 170,
+      "column": 19,
+      "endLine": 170,
+      "endColumn": 58,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 172,
+      "column": 20,
+      "endLine": 172,
+      "endColumn": 96,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 173,
+      "column": 14,
+      "endLine": 173,
+      "endColumn": 22,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "get_db",
+        "line": 89,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 175,
+      "column": 28,
+      "endLine": 177,
+      "endColumn": 14,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 175,
+      "column": 28,
+      "endLine": 177,
+      "endColumn": 25,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 179,
+      "column": 17,
+      "endLine": 179,
+      "endColumn": 27,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 181,
+      "column": 24,
+      "endLine": 181,
+      "endColumn": 33,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 181,
+      "column": 45,
+      "endLine": 184,
+      "endColumn": 14,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 188,
+      "column": 24,
+      "endLine": 191,
+      "endColumn": 14,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 192,
+      "column": 23,
+      "endLine": 192,
+      "endColumn": 57,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 193,
+      "column": 29,
+      "endLine": 193,
+      "endColumn": 65,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 193,
+      "column": 69,
+      "endLine": 193,
+      "endColumn": 94,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 194,
+      "column": 29,
+      "endLine": 194,
+      "endColumn": 68,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 195,
+      "column": 20,
+      "endLine": 195,
+      "endColumn": 50,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 195,
+      "column": 58,
+      "endLine": 195,
+      "endColumn": 79,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 196,
+      "column": 23,
+      "endLine": 196,
+      "endColumn": 84,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 198,
+      "column": 13,
+      "endLine": 198,
+      "endColumn": 59,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 199,
+      "column": 20,
+      "endLine": 199,
+      "endColumn": 117,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 201,
+      "column": 13,
+      "endLine": 201,
+      "endColumn": 56,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 202,
+      "column": 20,
+      "endLine": 202,
+      "endColumn": 140,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 204,
+      "column": 13,
+      "endLine": 204,
+      "endColumn": 77,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 205,
+      "column": 20,
+      "endLine": 205,
+      "endColumn": 149,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 207,
+      "column": 13,
+      "endLine": 207,
+      "endColumn": 72,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 208,
+      "column": 20,
+      "endLine": 208,
+      "endColumn": 136,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 210,
+      "column": 13,
+      "endLine": 210,
+      "endColumn": 81,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 211,
+      "column": 20,
+      "endLine": 211,
+      "endColumn": 145,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 214,
+      "column": 13,
+      "endLine": 214,
+      "endColumn": 42,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 216,
+      "column": 35,
+      "endLine": 219,
+      "endColumn": 18,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 221,
+      "column": 28,
+      "endLine": 221,
+      "endColumn": 37,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 221,
+      "column": 49,
+      "endLine": 224,
+      "endColumn": 18,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 225,
+      "column": 46,
+      "endLine": 227,
+      "endColumn": 18,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 225,
+      "column": 46,
+      "endLine": 227,
+      "endColumn": 29,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 228,
+      "column": 28,
+      "endLine": 228,
+      "endColumn": 135,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "render_chat",
+        "line": 124,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 229,
+      "column": 13,
+      "endLine": 232,
+      "endColumn": 14,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 233,
+      "column": 16,
+      "endLine": 233,
+      "endColumn": 75,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 233,
+      "column": 25,
+      "endLine": 233,
+      "endColumn": 74,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 235,
+      "column": 6,
+      "endLine": 235,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 237,
+      "column": 14,
+      "endLine": 237,
+      "endColumn": 22,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "get_db",
+        "line": 89,
+        "column": 5
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 239,
+      "column": 22,
+      "endLine": 239,
+      "endColumn": 94,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 241,
+      "column": 13,
+      "endLine": 241,
+      "endColumn": 23,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 242,
+      "column": 16,
+      "endLine": 242,
+      "endColumn": 42,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 242,
+      "column": 25,
+      "endLine": 242,
+      "endColumn": 41,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 248,
+      "column": 11,
+      "endLine": 248,
+      "endColumn": 23,
+      "resolution": "same-file-function",
+      "target": {
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "app.py",
+      "line": 250,
+      "column": 18,
+      "endLine": 250,
+      "endColumn": 63,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "app.py",
+      "line": 252,
+      "column": 15,
+      "endLine": 252,
+      "endColumn": 66,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 254,
+      "column": 15,
+      "endLine": 254,
+      "endColumn": 99,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "app.py",
+      "line": 255,
+      "column": 5,
+      "endLine": 255,
+      "endColumn": 43,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 21,
+      "column": 9,
+      "endLine": 21,
+      "endColumn": 39,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 22,
+      "column": 9,
+      "endLine": 22,
+      "endColumn": 34,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 23,
+      "column": 16,
+      "endLine": 25,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 24,
+      "column": 22,
+      "endLine": 24,
+      "endColumn": 86,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 24,
+      "column": 46,
+      "endLine": 24,
+      "endColumn": 85,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 30,
+      "column": 9,
+      "endLine": 30,
+      "endColumn": 91,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 30,
+      "column": 25,
+      "endLine": 30,
+      "endColumn": 56,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 31,
+      "column": 26,
+      "endLine": 31,
+      "endColumn": 55,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 32,
+      "column": 9,
+      "endLine": 32,
+      "endColumn": 48,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 33,
+      "column": 25,
+      "endLine": 33,
+      "endColumn": 72,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 33,
+      "column": 29,
+      "endLine": 33,
+      "endColumn": 54,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 34,
+      "column": 28,
+      "endLine": 34,
+      "endColumn": 45,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 35,
+      "column": 18,
+      "endLine": 35,
+      "endColumn": 85,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 35,
+      "column": 39,
+      "endLine": 35,
+      "endColumn": 84,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 43,
+      "column": 20,
+      "endLine": 43,
+      "endColumn": 76,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 44,
+      "column": 24,
+      "endLine": 44,
+      "endColumn": 46,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 47,
+      "column": 20,
+      "endLine": 47,
+      "endColumn": 78,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 48,
+      "column": 9,
+      "endLine": 48,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 50,
+      "column": 22,
+      "endLine": 53,
+      "endColumn": 10,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 52,
+      "column": 27,
+      "endLine": 52,
+      "endColumn": 94,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 52,
+      "column": 48,
+      "endLine": 52,
+      "endColumn": 93,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 54,
+      "column": 20,
+      "endLine": 54,
+      "endColumn": 44,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 54,
+      "column": 20,
+      "endLine": 54,
+      "endColumn": 58,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 55,
+      "column": 9,
+      "endLine": 55,
+      "endColumn": 56,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 56,
+      "column": 9,
+      "endLine": 56,
+      "endColumn": 54,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 57,
+      "column": 9,
+      "endLine": 57,
+      "endColumn": 91,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 57,
+      "column": 43,
+      "endLine": 57,
+      "endColumn": 81,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 57,
+      "column": 43,
+      "endLine": 57,
+      "endColumn": 90,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 60,
+      "column": 17,
+      "endLine": 60,
+      "endColumn": 79,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 61,
+      "column": 18,
+      "endLine": 61,
+      "endColumn": 81,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 62,
+      "column": 9,
+      "endLine": 62,
+      "endColumn": 43,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 63,
+      "column": 9,
+      "endLine": 63,
+      "endColumn": 76,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 63,
+      "column": 46,
+      "endLine": 63,
+      "endColumn": 70,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 64,
+      "column": 9,
+      "endLine": 64,
+      "endColumn": 76,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 64,
+      "column": 47,
+      "endLine": 64,
+      "endColumn": 70,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 65,
+      "column": 9,
+      "endLine": 65,
+      "endColumn": 45,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 66,
+      "column": 9,
+      "endLine": 66,
+      "endColumn": 67,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 66,
+      "column": 26,
+      "endLine": 66,
+      "endColumn": 49,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 67,
+      "column": 9,
+      "endLine": 67,
+      "endColumn": 77,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 67,
+      "column": 47,
+      "endLine": 67,
+      "endColumn": 71,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 70,
+      "column": 20,
+      "endLine": 70,
+      "endColumn": 69,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 71,
+      "column": 9,
+      "endLine": 71,
+      "endColumn": 67,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 72,
+      "column": 9,
+      "endLine": 79,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 82,
+      "column": 20,
+      "endLine": 82,
+      "endColumn": 85,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 83,
+      "column": 9,
+      "endLine": 83,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 85,
+      "column": 9,
+      "endLine": 85,
+      "endColumn": 66,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 86,
+      "column": 9,
+      "endLine": 86,
+      "endColumn": 68,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 86,
+      "column": 36,
+      "endLine": 86,
+      "endColumn": 62,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 87,
+      "column": 9,
+      "endLine": 87,
+      "endColumn": 80,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 88,
+      "column": 9,
+      "endLine": 88,
+      "endColumn": 66,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 89,
+      "column": 22,
+      "endLine": 92,
+      "endColumn": 10,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 91,
+      "column": 27,
+      "endLine": 91,
+      "endColumn": 94,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 91,
+      "column": 48,
+      "endLine": 91,
+      "endColumn": 93,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 93,
+      "column": 9,
+      "endLine": 93,
+      "endColumn": 33,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 93,
+      "column": 9,
+      "endLine": 93,
+      "endColumn": 83,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 94,
+      "column": 9,
+      "endLine": 94,
+      "endColumn": 66,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 97,
+      "column": 34,
+      "endLine": 97,
+      "endColumn": 82,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 98,
+      "column": 20,
+      "endLine": 98,
+      "endColumn": 85,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 99,
+      "column": 9,
+      "endLine": 99,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 100,
+      "column": 9,
+      "endLine": 100,
+      "endColumn": 62,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 101,
+      "column": 9,
+      "endLine": 101,
+      "endColumn": 47,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 104,
+      "column": 20,
+      "endLine": 104,
+      "endColumn": 93,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 105,
+      "column": 9,
+      "endLine": 105,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 106,
+      "column": 9,
+      "endLine": 106,
+      "endColumn": 56,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 109,
+      "column": 27,
+      "endLine": 109,
+      "endColumn": 76,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 109,
+      "column": 31,
+      "endLine": 109,
+      "endColumn": 56,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 110,
+      "column": 14,
+      "endLine": 110,
+      "endColumn": 46,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 111,
+      "column": 13,
+      "endLine": 121,
+      "endColumn": 17,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 123,
+      "column": 15,
+      "endLine": 125,
+      "endColumn": 10,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 124,
+      "column": 37,
+      "endLine": 124,
+      "endColumn": 104,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 124,
+      "column": 58,
+      "endLine": 124,
+      "endColumn": 103,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 126,
+      "column": 20,
+      "endLine": 126,
+      "endColumn": 37,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 126,
+      "column": 20,
+      "endLine": 126,
+      "endColumn": 83,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 127,
+      "column": 9,
+      "endLine": 127,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 128,
+      "column": 9,
+      "endLine": 128,
+      "endColumn": 68,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 129,
+      "column": 9,
+      "endLine": 129,
+      "endColumn": 86,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 131,
+      "column": 21,
+      "endLine": 133,
+      "endColumn": 10,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 132,
+      "column": 37,
+      "endLine": 132,
+      "endColumn": 104,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 132,
+      "column": 58,
+      "endLine": 132,
+      "endColumn": 103,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 134,
+      "column": 9,
+      "endLine": 134,
+      "endColumn": 32,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 134,
+      "column": 9,
+      "endLine": 134,
+      "endColumn": 84,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 135,
+      "column": 9,
+      "endLine": 135,
+      "endColumn": 68,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 138,
+      "column": 20,
+      "endLine": 138,
+      "endColumn": 68,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 139,
+      "column": 34,
+      "endLine": 139,
+      "endColumn": 82,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 140,
+      "column": 20,
+      "endLine": 140,
+      "endColumn": 84,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 141,
+      "column": 9,
+      "endLine": 141,
+      "endColumn": 57,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 142,
+      "column": 9,
+      "endLine": 142,
+      "endColumn": 48,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 144,
+      "column": 9,
+      "endLine": 144,
+      "endColumn": 63,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 145,
+      "column": 9,
+      "endLine": 145,
+      "endColumn": 80,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 145,
+      "column": 45,
+      "endLine": 145,
+      "endColumn": 79,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 148,
+      "column": 20,
+      "endLine": 148,
+      "endColumn": 66,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 149,
+      "column": 9,
+      "endLine": 149,
+      "endColumn": 54,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 150,
+      "column": 9,
+      "endLine": 150,
+      "endColumn": 56,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 154,
+      "column": 14,
+      "endLine": 154,
+      "endColumn": 57,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 155,
+      "column": 13,
+      "endLine": 155,
+      "endColumn": 71,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 155,
+      "column": 62,
+      "endLine": 155,
+      "endColumn": 70,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 158,
+      "column": 20,
+      "endLine": 158,
+      "endColumn": 41,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 159,
+      "column": 9,
+      "endLine": 159,
+      "endColumn": 61,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 160,
+      "column": 9,
+      "endLine": 160,
+      "endColumn": 89,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 161,
+      "column": 9,
+      "endLine": 161,
+      "endColumn": 91,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 163,
+      "column": 30,
+      "endLine": 163,
+      "endColumn": 73,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 164,
+      "column": 13,
+      "endLine": 164,
+      "endColumn": 62,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 165,
+      "column": 13,
+      "endLine": 165,
+      "endColumn": 35,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 168,
+      "column": 20,
+      "endLine": 168,
+      "endColumn": 79,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 169,
+      "column": 9,
+      "endLine": 169,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 172,
+      "column": 20,
+      "endLine": 174,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 175,
+      "column": 9,
+      "endLine": 175,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 176,
+      "column": 9,
+      "endLine": 176,
+      "endColumn": 56,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 179,
+      "column": 9,
+      "endLine": 179,
+      "endColumn": 28,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 179,
+      "column": 9,
+      "endLine": 179,
+      "endColumn": 37,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 180,
+      "column": 9,
+      "endLine": 180,
+      "endColumn": 28,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 180,
+      "column": 9,
+      "endLine": 180,
+      "endColumn": 36,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 181,
+      "column": 20,
+      "endLine": 181,
+      "endColumn": 41,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 182,
+      "column": 9,
+      "endLine": 182,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 183,
+      "column": 9,
+      "endLine": 183,
+      "endColumn": 61,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 193,
+      "column": 18,
+      "endLine": 193,
+      "endColumn": 47,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 193,
+      "column": 49,
+      "endLine": 193,
+      "endColumn": 78,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 194,
+      "column": 17,
+      "endLine": 194,
+      "endColumn": 53,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "validate_local_url",
+        "line": 13,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 200,
+      "column": 13,
+      "endLine": 200,
+      "endColumn": 46,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 200,
+      "column": 29,
+      "endLine": 200,
+      "endColumn": 45,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 201,
+      "column": 20,
+      "endLine": 201,
+      "endColumn": 107,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 203,
+      "column": 21,
+      "endLine": 203,
+      "endColumn": 49,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 204,
+      "column": 14,
+      "endLine": 204,
+      "endColumn": 83,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 205,
+      "column": 19,
+      "endLine": 205,
+      "endColumn": 53,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 206,
+      "column": 20,
+      "endLine": 206,
+      "endColumn": 37,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 206,
+      "column": 20,
+      "endLine": 206,
+      "endColumn": 81,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 207,
+      "column": 9,
+      "endLine": 207,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 208,
+      "column": 9,
+      "endLine": 208,
+      "endColumn": 83,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 212,
+      "column": 21,
+      "endLine": 222,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 214,
+      "column": 17,
+      "endLine": 214,
+      "endColumn": 50,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 214,
+      "column": 33,
+      "endLine": 214,
+      "endColumn": 49,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 215,
+      "column": 20,
+      "endLine": 220,
+      "endColumn": 19,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 224,
+      "column": 14,
+      "endLine": 224,
+      "endColumn": 83,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 225,
+      "column": 19,
+      "endLine": 225,
+      "endColumn": 53,
+      "resolution": "python-source-declaration",
+      "target": {
+        "file": "app.py",
+        "name": "create_app",
+        "line": 27,
+        "column": 1
+      }
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 226,
+      "column": 20,
+      "endLine": 226,
+      "endColumn": 37,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 226,
+      "column": 20,
+      "endLine": 226,
+      "endColumn": 81,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 227,
+      "column": 9,
+      "endLine": 227,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 228,
+      "column": 9,
+      "endLine": 228,
+      "endColumn": 83,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 231,
+      "column": 19,
+      "endLine": 231,
+      "endColumn": 86,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 232,
+      "column": 34,
+      "endLine": 232,
+      "endColumn": 98,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 233,
+      "column": 20,
+      "endLine": 233,
+      "endColumn": 75,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 234,
+      "column": 9,
+      "endLine": 234,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 235,
+      "column": 9,
+      "endLine": 235,
+      "endColumn": 53,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 238,
+      "column": 52,
+      "endLine": 240,
+      "endColumn": 10,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 239,
+      "column": 22,
+      "endLine": 239,
+      "endColumn": 51,
+      "resolution": "unresolved",
+      "reason": "no-local-function-binding"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 241,
+      "column": 20,
+      "endLine": 241,
+      "endColumn": 75,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 242,
+      "column": 9,
+      "endLine": 242,
+      "endColumn": 52,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 243,
+      "column": 9,
+      "endLine": 243,
+      "endColumn": 53,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 244,
+      "column": 9,
+      "endLine": 244,
+      "endColumn": 64,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 244,
+      "column": 37,
+      "endLine": 244,
+      "endColumn": 58,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    },
+    {
+      "file": "tests/test_app.py",
+      "line": 248,
+      "column": 5,
+      "endLine": 248,
+      "endColumn": 20,
+      "resolution": "unresolved",
+      "reason": "unsupported-callee"
+    }
+  ],
+  "unresolved": {
+    "external": 16,
+    "outside": 0,
+    "unknown": 0,
+    "opaque": 0
+  }
+}

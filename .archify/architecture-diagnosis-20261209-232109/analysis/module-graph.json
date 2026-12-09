@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "repository": {
+    "revision": null,
+    "baseRevision": "0516d049d96f48882db7024b58844228445ed086",
+    "sourceKind": "working-tree",
+    "root": ".",
+    "url": "https://github.com/rmiravalles/ollama-local-chat.git",
+    "language": "py",
+    "adapter": "pyright-parser@1.1.414/python-3.14",
+    "adapterRevision": 17,
+    "snapshotId": "2c6f61540203ca4a47b31bd5f12ba2f8cbf7b23933f98843e240fbe3c1ae3dd3"
+  },
+  "grouping": {
+    "depth": 2,
+    "packageBoundaries": true,
+    "groups": []
+  },
+  "excluded": {
+    "roles": [
+      "generated",
+      "test"
+    ],
+    "files": 1
+  },
+  "modules": [
+    {
+      "id": "app",
+      "label": "app.py",
+      "path": "",
+      "files": 1,
+      "loc": 255,
+      "fanIn": 0,
+      "fanOut": 0,
+      "instability": null,
+      "entry": [
+        "app.py"
+      ]
+    }
+  ],
+  "fileModules": {
+    "app.py": "app"
+  },
+  "edges": [],
+  "unresolved": {
+    "external": 16,
+    "outside": 0,
+    "unknown": 0,
+    "opaque": 0
+  }
+}

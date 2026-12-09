@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "3d8e784a-0935-469e-bafd-17b57f9bd3be",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-diagnosis-20261209-232109/.analysis-input-c6c89ebee6bd26127d1c6f05.json",
+  "output": "/home/rodrigo/Repos/ollama-local-chat/.archify/architecture-diagnosis-20261209-232109/architecture.html",
+  "specification": {
+    "sha256": "2ab88ca998fa8413fa08627e8dd42b16aa7d73c6ba1286cb58e9382f9577915d",
+    "bytes": 3845
+  },
+  "artifact": {
+    "sha256": "1d96d5cfeec007baf6be29af1427aa4eee675e4bbcc1799e17bd4a316ad02ee2",
+    "bytes": 943431
+  }
+}
