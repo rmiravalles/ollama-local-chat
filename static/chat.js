@@ -16,6 +16,30 @@ document.querySelectorAll('.markdown-source').forEach((source) => {
     });
 });
 
+document.querySelectorAll('.copy-button').forEach((button) => {
+    button.addEventListener('click', async () => {
+        const turn = button.closest('.turn');
+        const source = turn.querySelector('.markdown-source');
+        const text = source
+            ? JSON.parse(source.textContent)
+            : turn.querySelector('.turn-content').textContent;
+
+        try {
+            await navigator.clipboard.writeText(text);
+            button.textContent = 'Copied';
+            button.setAttribute('aria-label', 'Copied');
+        } catch (error) {
+            button.textContent = 'Copy failed';
+            button.setAttribute('aria-label', 'Copy failed');
+        }
+
+        window.setTimeout(() => {
+            button.textContent = 'Copy';
+            button.setAttribute('aria-label', `Copy ${turn.querySelector('.turn-label').textContent} message`);
+        }, 2000);
+    });
+});
+
 const chatForm = document.querySelector('#chat-form');
 const chatMessage = document.querySelector('#chat-message');
 const thinkingStatus = document.querySelector('#thinking-status');

@@ -124,10 +124,23 @@
         }
 
         .turn {
+            position: relative;
             border: 1px solid var(--border);
             border-radius: 14px;
-            padding: 14px 16px;
+            padding: 42px 16px 14px;
             background: #fff;
+        }
+
+        .copy-button {
+            position: absolute;
+            top: 10px;
+            right: 12px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 6px 10px;
+            color: var(--text);
+            background: #fff;
+            font-size: 0.8rem;
         }
 
         .turn-label {
@@ -255,6 +268,12 @@
                     <div class="chat-log">
                         {% for message in chat_history %}
                             <article class="turn">
+                                <button
+                                    class="copy-button"
+                                    type="button"
+                                    aria-label="Copy {{ message.role }} message"
+                                    aria-live="polite"
+                                >Copy</button>
                                 <p class="turn-label">{{ message.role }}</p>
 
                                 {% if message.role == 'assistant' %}
