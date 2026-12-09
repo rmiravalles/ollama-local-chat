@@ -77,8 +77,16 @@ Create the customized model from the included `Modelfile`:
 ollama create qwen-zen -f Modelfile
 ```
 
-It uses `qwen2.5:1.5b`, a temperature of 0.9, and a soothing, pragmatic
-persona that includes a short and practical advice on mindfulness and well-being practices in each response, backed by sayings of Zen masters. These are instructions, not guarantees of model behavior. Edit the `FROM`, `PARAMETER`, or `SYSTEM` entries to customize it, then rerun the create command. If your configured base model differs from `qwen2.5:1.5b`, change `FROM` to match it before creating the Zen model. If you give the created model a different name, set
+It uses `qwen2.5:1.5b`, a temperature of 0.9, and a context length of 8,192
+tokens (`num_ctx`), with a soothing, pragmatic persona that includes a short
+and practical advice on mindfulness and well-being practices in each response,
+backed by sayings of Zen masters. These are instructions, not guarantees of
+model behavior. Adjust the `num_ctx` parameter in the `Modelfile` if you need a
+different context length; 8,192 is a balanced default for everyday use. Edit the
+`FROM`, `PARAMETER`, or `SYSTEM` entries to customize the model, then rerun the
+create command. If your configured base model differs from `qwen2.5:1.5b`,
+change `FROM` to match it before creating the Zen model. If you give the created
+model a different name, set
 `OLLAMA_ZEN_MODEL_NAME` in `.env` to that name.
 
 ## Run and use
