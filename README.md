@@ -14,6 +14,23 @@ code.
 Installing software, Python packages, and models requires network access. Once
 they are installed, the application can work offline with a local model.
 
+## GitHub Codespaces
+
+The repository includes a devcontainer for Codespaces. It starts the chat app
+and a private Ollama service together. On startup, Ollama downloads the
+`qwen2.5:1.5b` model if needed, creates the optional `qwen-zen` assistant from
+the included `Modelfile`, and loads the base model into memory. The initial
+startup takes longer while the model downloads. Ollama's named volume keeps
+downloaded models when the Codespace is stopped and restarted.
+
+Open port 5000 in the Codespace to use the chat. The Ollama API is available
+only to the devcontainer services; it is not forwarded as a public port.
+Codespaces runs this CPU-only by default, so generation may be slower than on
+a machine with a supported GPU.
+
+Running `python app.py` outside Codespaces continues to use the local Ollama
+service configured in `.env`; its default bind address remains `127.0.0.1`.
+
 ## Choosing a model
 
 A **local LLM** runs on your own hardware, so inference can happen offline and

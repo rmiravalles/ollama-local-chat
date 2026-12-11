@@ -154,6 +154,23 @@ class ChatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "local"):
             chat_app.create_app(self.settings, ollama_client=object())
 
+    def test_devcontainer_ollama_service_endpoint_is_allowed(self):
+        self.settings["OLLAMA_BASE_URL"] = "http://ollama:11434/v1"
+        chat_app.create_app(self.settings, ollama_client=object())
+
+    def test_ollama_service_requires_its_internal_http_endpoint(self):
+        for address in ("https://ollama:11434/v1", "http://ollama:11435/v1"):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                chat_app.validate_local_url(address)
+
+    def test_codespaces_forwarded_hostname_is_trusted(self):
+        with patch.dict(chat_app.os.environ, {"CODESPACES": "true"}):
+            app = chat_app.create_app(
+                self.settings, ollama_client=SimpleNamespace(chat=SimpleNamespace())
+            )
+        response = app.test_client().get("/", headers={"Host": "repo-5000.app.github.dev"})
+        self.assertEqual(response.status_code, 200)
+
     def test_page_uses_only_local_assets(self):
         response = self.browser.get("/")
         self.assertNotIn(b"cdn.jsdelivr.net", response.data)

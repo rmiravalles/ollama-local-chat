@@ -1,0 +1,35 @@
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+    command: ["python", ".devcontainer/start_codespaces.py"]
+    working_dir: /workspaces
+    user: vscode
+    init: true
+    volumes:
+      - ..:/workspaces:cached
+    environment:
+      APP_HOST: 0.0.0.0
+      CODESPACES: "true"
+      OLLAMA_API_URL: http://ollama:11434
+      OLLAMA_BASE_URL: http://ollama:11434/v1
+      OLLAMA_MODEL_NAME: qwen2.5:1.5b
+      OLLAMA_ZEN_MODEL_NAME: qwen-zen
+      OLLAMA_API_KEY: ollama
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  ollama:
+    image: ollama/ollama:0.40.21
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  ollama-data:

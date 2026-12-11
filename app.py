@@ -14,18 +14,34 @@ def validate_local_url(value: str) -> None:
     try:
         url = urlsplit(value)
         hostname = url.hostname
-        url.port
+        port = url.port
         if not hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError
+    except ValueError:
+        raise ValueError(
+            "OLLAMA_BASE_URL must use a local loopback address or the devcontainer Ollama service."
+        ) from None
+    if hostname.lower() == "ollama":
+        if url.scheme == "http" and port == 11434:
+            return
+        raise ValueError(
+            "OLLAMA_BASE_URL must use a local loopback address or the devcontainer Ollama service."
+        )
+    try:
         local = hostname.lower() == "localhost" or ipaddress.ip_address(hostname).is_loopback
     except ValueError:
         local = False
     if not local or url.scheme not in ("http", "https"):
-        raise ValueError("OLLAMA_BASE_URL must use a local loopback address.")
+        raise ValueError(
+            "OLLAMA_BASE_URL must use a local loopback address or the devcontainer Ollama service."
+        )
 
 
 def create_app(config=None, *, ollama_client=None):
     load_dotenv()
+    trusted_hosts = ["localhost", "127.0.0.1", "[::1]"]
+    if os.getenv("CODESPACES", "").lower() == "true":
+        trusted_hosts.append(".app.github.dev")
     app = Flask(__name__, instance_relative_config=True)
     app.config.from_mapping(
         DATABASE=str(Path(app.instance_path) / "chats.sqlite3"),
@@ -33,8 +49,9 @@ def create_app(config=None, *, ollama_client=None):
         OLLAMA_MODEL_NAME=os.getenv("OLLAMA_MODEL_NAME"),
         OLLAMA_ZEN_MODEL_NAME=os.getenv("OLLAMA_ZEN_MODEL_NAME", "qwen-zen"),
         OLLAMA_API_KEY=os.getenv("OLLAMA_API_KEY"),
+        APP_HOST=os.getenv("APP_HOST", "127.0.0.1"),
         MAX_CONTENT_LENGTH=1024 * 1024,
-        TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"],
+        TRUSTED_HOSTS=trusted_hosts,
     )
     if config:
         app.config.update(config)
@@ -252,4 +269,4 @@ if __name__ == "__main__":
         raise SystemExit(f"Could not connect to Ollama: {error}") from error
     if app.config["OLLAMA_MODEL_NAME"] not in {model.id for model in models.data}:
         raise SystemExit(f"Model '{app.config['OLLAMA_MODEL_NAME']}' is not available in Ollama.")
-    app.run(host="127.0.0.1", debug=False)
+    app.run(host=app.config["APP_HOST"], debug=False)

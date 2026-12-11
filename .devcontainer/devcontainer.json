@@ -1,0 +1,16 @@
+{
+  "name": "Ollama Local Chat",
+  "dockerComposeFile": "compose.yaml",
+  "service": "app",
+  "overrideCommand": false,
+  "workspaceFolder": "/workspaces",
+  "forwardPorts": [5000],
+  "portsAttributes": {
+    "5000": {
+      "label": "Ollama Local Chat",
+      "onAutoForward": "openBrowser",
+      "visibility": "private"
+    }
+  },
+  "remoteUser": "vscode"
+}
